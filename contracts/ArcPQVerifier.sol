@@ -27,7 +27,7 @@ library ArcPQVerifier {
 
     /// @notice Computes the canonical 32-byte ArcPQDigestV1 digest bound to chain,
     ///         contract, purpose, nonce, deadline, payloadHash, and keyEpoch.
-    /// @dev Matches `@achswap/arc-pq-sdk` and the Arc PQ Signer extension byte-for-byte.
+    /// @dev Matches the arc-pq-sdk TypeScript package and the Arc PQ Signer extension byte-for-byte.
     function computeDigestV1(
         uint256 chainId,
         address verifyingContract,
