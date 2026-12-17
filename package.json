@@ -1,0 +1,38 @@
+{
+  "name": "arc-pq-signer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Arc PQ Signer — Developed by AchSwap Research. An open-source post-quantum (SLH-DSA-SHA2-128s / FIPS 205) signing companion, provider specification, SDK, and test vector suite for the Arc ecosystem.",
+  "license": "MIT",
+  "author": "AchSwap Research",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Achswap/arc-pq-signer.git"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build:sdk": "tsc -p sdk/tsconfig.json",
+    "build:extension": "node scripts/build-extension.mjs",
+    "build": "npm run build:sdk && npm run build:extension",
+    "check": "tsc -p tsconfig.json --noEmit && tsc -p sdk/tsconfig.json --noEmit",
+    "test:vectors": "node test-vectors/verify-vectors.mjs",
+    "test:vectors:live": "node test-vectors/verify-vectors.mjs --live",
+    "test:security": "node --test tests/*.test.mjs",
+    "test": "npm run check && npm run build && npm run test:vectors && npm run test:security",
+    "audit:licenses": "node scripts/audit-licenses.mjs",
+    "repro:check": "node scripts/repro-check.mjs",
+    "bench": "node benchmarks/bench-slh-dsa.mjs"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.5.4"
+  },
+  "devDependencies": {
+    "@types/chrome": "0.0.314",
+    "@types/node": "22.15.3",
+    "esbuild": "0.25.4",
+    "typescript": "5.8.3"
+  }
+}

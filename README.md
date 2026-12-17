@@ -1,0 +1,72 @@
+# Arc PQ Signer
+
+**Developed by AchSwap Research**
+
+*An open-source post-quantum (`SLH-DSA-SHA2-128s` / NIST FIPS 205) signing companion, experimental provider specification, TypeScript SDK, Solidity verifier, and cross-language test vector suite for the Arc ecosystem.*
+
+> **Experimental · Developer-first · Non-custodial by design · MIT License**  
+> Free to use, zero fees, commercial reuse permitted under MIT. Not affiliated with or endorsed by Circle or Arc.
+
+---
+
+## Verified Arc Mainnet Precompile Target
+
+Empirically verified via read-only `eth_call` / `eth_estimateGas` against live **Arc Mainnet (Chain ID `5042`, blocks `#36906019` and `#36906666`)**:
+
+- **Precompile:** `0x1800000000000000000000000000000000000004`
+- **Solidity Interface:** `verifySlhDsaSha2128s(bytes publicKey, bytes message, bytes signature) external view returns (bool)`
+- **Selector:** `0xbf4db8ba`
+- **Algorithm & Framing:** Pure NIST FIPS 205 `SLH-DSA-SHA2-128s`, empty context (`ctx = ""`), `pk = 32 B`, `sk = 64 B`, `sig = 7,856 B`
+- **Direct Verification Cost (32 B digest, 8,132 B calldata):** `382,528` gas (`~$0.00765` USDC at 20 gwei floor / `~$0.00956` USDC at 25 gwei)
+
+---
+
+## Repository Structure
+
+| Path | Description |
+|---|---|
+| `extension/` | Strict MV3 Chrome extension (AES-256-GCM + PBKDF2-600k encrypted vault, offscreen Web Worker crypto, trusted origin/frame binding, anti-blind-signing UI, built-in read-only precompile playground) |
+| `spec/ARC-PQ-PROVIDER-SPEC.md` | Experimental Proposal v0.1.0 for collision-free `arc-pq:*` discovery, canonical `ArcPQDigestV1` digests, and RPC methods |
+| `sdk/` | `@achswap/arc-pq-sdk` TypeScript library (provider discovery, `computeArcPQDigestV1`, verified ABI encoder, read-only `verifyOnArcPrecompile`) |
+| `contracts/` | MIT reference Solidity `IArcPQSignatureVerify.sol` & `ArcPQVerifier.sol` matching the SDK byte-for-byte |
+| `test-vectors/` | Deterministic positive & negative `SLH-DSA-SHA2-128s` + `ArcPQDigestV1` test vectors cross-verified across `@noble/post-quantum`, OpenSSL 3.5+, and Arc Mainnet |
+| `benchmarks/` | Reproducible client/server signing, verification, KDF, and Arc gas/USDC cost benchmarks (`RESULTS.md`) |
+| `examples/demo-dapp/` | Minimal standalone developer demo dApp proving collision-free discovery alongside EIP-6963 wallets |
+| `SECURITY.md` | Complete MV3 threat model, trust boundaries, and honest limitations |
+
+---
+
+## Reproducible Build & Verification
+
+Requires Node.js `>= 22.0.0`.
+
+```bash
+npm ci
+npm run check           # Strict TypeScript check across SDK + extension
+npm run build           # Compiles SDK + deterministic MV3 bundle + SHA256SUMS.txt
+npm run repro:check     # Verifies two clean consecutive builds match byte-for-byte
+npm run audit:licenses  # Verifies every installed dependency has a permissive license
+npm run test:vectors    # Cross-verifies all 8 vectors (@noble + OpenSSL 3.5+ + SDK)
+npm run test:security   # Hostile-page, iframe, nav-race, vault, blind-sign, EIP-6963 tests
+```
+
+To also cross-verify every test vector via read-only `eth_call` against live Arc Mainnet:
+
+```bash
+npm run test:vectors:live
+```
+
+### Loading the Extension in Chrome (Developer Testing)
+1. Run `npm ci && npm run build`.
+2. Open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked**.
+3. Select `extension/dist/`.
+
+---
+
+## Honest Limitations
+
+- **Experimental software:** Intended for developer testing, protocol prototyping, and opt-in application-layer PQ authorization.
+- **ECDSA accounts remain ECDSA-dependent:** Signing with `SLH-DSA-SHA2-128s` does not replace native EOA ECDSA signatures until protocol-level post-quantum account abstraction (e.g., EIP-8141) ships.
+- **Read-only `eth_call` ≠ on-chain attestation:** Playground verification checks validity against Arc's live precompile without sending a transaction.
+- **Browser / JS memory limits:** Secret key buffers are overwritten (`.fill(0)`) after use as best-effort hygiene, but JavaScript engines and compromised browsers/OSes cannot guarantee complete memory erasure.
+- **Pure-JS signing latency:** `SLH-DSA-SHA2-128s` signing in pure JS takes ~10–15 seconds (executed off the UI thread in a dedicated Web Worker; cryptographic parameters are never weakened for speed).

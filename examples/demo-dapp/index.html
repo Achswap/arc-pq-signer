@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Arc PQ Signer — Developer Demo dApp</title>
+    <style>
+      body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b0e14; color: #eef2fb; max-width: 780px; margin: 32px auto; padding: 0 16px; line-height: 1.5; }
+      .card { background: #121722; border: 1px solid rgba(255,255,255,.1); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+      button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; margin-right: 8px; margin-bottom: 8px; }
+      button.sec { background: #1f2937; }
+      pre { background: #090c11; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; }
+      .muted { color: #93a1be; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <h1>Arc PQ Signer — Developer Demo</h1>
+    <p class="muted">
+      Demonstrates collision-free <code>arc-pq:*</code> discovery alongside EIP-6963 wallets,
+      canonical <code>ArcPQDigestV1</code> structured signing, and free read-only verification
+      against Arc Mainnet precompile <code>0x1800000000000000000000000000000000000004</code>.
+    </p>
+    <div class="card">
+      <button id="btn-discover">1. Discover Providers</button>
+      <button id="btn-connect">2. Connect</button>
+      <button id="btn-sign">3. Sign Structured Digest</button>
+      <button id="btn-verify">4. Verify on Arc Mainnet (Read-Only eth_call)</button>
+      <button id="btn-disconnect" class="sec">Disconnect</button>
+    </div>
+    <div class="card">
+      <strong>Collision Check (EIP-6963 vs arc-pq):</strong>
+      <div id="collision-status" class="muted">Click "Discover Providers" to inspect.</div>
+    </div>
+    <div class="card">
+      <strong>Output Log</strong>
+      <pre id="output">Ready.</pre>
+    </div>
+    <script type="module" src="./demo.js"></script>
+  </body>
+</html>
