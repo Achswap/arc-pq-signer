@@ -239,12 +239,8 @@ function buildKeysTab(): HTMLElement {
     for (const p of state.pendingRequests) {
       const openBtn = el("button", { class: "btn btn-sm btn-primary", type: "button" }, "Review");
       openBtn.addEventListener("click", () => {
-        void chrome.windows.create({
-          url: chrome.runtime.getURL(`approve.html?requestId=${encodeURIComponent(p.requestId)}`),
-          type: "popup",
-          width: 440,
-          height: 680,
-          focused: true,
+        void sendUiCmd("OPEN_PENDING_POPUP", { requestId: p.requestId }).catch((e) => {
+          setStatus(e instanceof Error ? e.message : "Failed to open approval popup", "error");
         });
       });
       pendingCard.appendChild(
@@ -459,6 +455,7 @@ function buildPlaygroundTab(): HTMLElement {
       el(
         "div",
         { class: "pills" },
+        r.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
         el(
           "span",
           { class: `pill ${r.localVerify.valid ? "pill-ok" : "pill-danger"}` },

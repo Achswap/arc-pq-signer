@@ -8,9 +8,10 @@
 import { ARC_PQ_ERROR_CODES } from "../../../sdk/src/index.js";
 
 export interface MinimalMessageSender {
-  readonly tab?: { readonly id?: number; readonly url?: string };
+  readonly tab?: { readonly id?: number; readonly url?: string; readonly active?: boolean };
   readonly frameId?: number;
   readonly documentId?: string;
+  readonly documentLifecycle?: string;
   readonly url?: string;
   readonly origin?: string;
 }
@@ -21,6 +22,12 @@ export interface TrustedSenderContext {
   readonly frameId: 0;
   readonly documentId: string | null;
   readonly url: string;
+  readonly tabActive?: boolean;
+  readonly documentLifecycle?: string;
+}
+
+export interface ValidateSenderOptions {
+  readonly requireActiveTab?: boolean;
 }
 
 export class ArcPQRpcError extends Error {
@@ -65,7 +72,10 @@ export function isAllowedOriginUrl(rawUrl: string): { allowed: boolean; origin: 
   };
 }
 
-export function validateTrustedSender(sender: MinimalMessageSender | undefined): TrustedSenderContext {
+export function validateTrustedSender(
+  sender: MinimalMessageSender | undefined,
+  options?: ValidateSenderOptions,
+): TrustedSenderContext {
   if (!sender || !sender.tab || typeof sender.tab.id !== "number" || sender.tab.id < 0) {
     throw new ArcPQRpcError(
       ARC_PQ_ERROR_CODES.UNTRUSTED_ORIGIN_OR_FRAME,
@@ -78,6 +88,33 @@ export function validateTrustedSender(sender: MinimalMessageSender | undefined):
       ARC_PQ_ERROR_CODES.UNTRUSTED_ORIGIN_OR_FRAME,
       "Requests from iframes or subframes are rejected",
     );
+  }
+
+  const documentLifecycle =
+    typeof sender.documentLifecycle === "string" && sender.documentLifecycle.length > 0
+      ? sender.documentLifecycle
+      : undefined;
+
+  if (documentLifecycle === "prerender") {
+    throw new ArcPQRpcError(
+      ARC_PQ_ERROR_CODES.UNTRUSTED_ORIGIN_OR_FRAME,
+      "Requests from prerendered documents are rejected",
+    );
+  }
+
+  if (options?.requireActiveTab) {
+    if (sender.tab.active !== true) {
+      throw new ArcPQRpcError(
+        ARC_PQ_ERROR_CODES.UNTRUSTED_ORIGIN_OR_FRAME,
+        "Interactive approval requests must originate from the active foreground tab",
+      );
+    }
+    if (documentLifecycle !== undefined && documentLifecycle !== "active") {
+      throw new ArcPQRpcError(
+        ARC_PQ_ERROR_CODES.UNTRUSTED_ORIGIN_OR_FRAME,
+        `Interactive approval requests are rejected for documentLifecycle=${documentLifecycle}`,
+      );
+    }
   }
 
   const rawUrl = sender.url;
@@ -112,5 +149,7 @@ export function validateTrustedSender(sender: MinimalMessageSender | undefined):
       ? sender.documentId
       : null,
     url: rawUrl,
+    tabActive: sender.tab.active,
+    documentLifecycle,
   };
 }

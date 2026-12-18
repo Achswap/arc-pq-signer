@@ -43,43 +43,51 @@ export function validateStructuredRequest(
     throw new Error("structured request must be an object");
   }
   const r = req as Record<string, unknown>;
+  const rawChainId = r.chainId;
+  const rawVerifyingContract = r.verifyingContract;
+  const rawPurpose = r.purpose;
+  const rawNonce = r.nonce;
+  const rawDeadline = r.deadline;
+  const rawPayloadHash = r.payloadHash;
+  const rawKeyEpoch = r.keyEpoch;
+  const rawDecodedFields = r.decodedFields;
 
   if (
-    typeof r.chainId !== "number" ||
-    !Number.isInteger(r.chainId) ||
-    r.chainId <= 0 ||
-    r.chainId > Number.MAX_SAFE_INTEGER
+    typeof rawChainId !== "number" ||
+    !Number.isInteger(rawChainId) ||
+    rawChainId <= 0 ||
+    rawChainId > Number.MAX_SAFE_INTEGER
   ) {
     throw new Error("chainId must be a positive safe integer");
   }
 
-  if (typeof r.verifyingContract !== "string" || !ADDRESS_RE.test(r.verifyingContract)) {
+  if (typeof rawVerifyingContract !== "string" || !ADDRESS_RE.test(rawVerifyingContract)) {
     throw new Error("verifyingContract must be a 20-byte 0x-prefixed hex address");
   }
 
-  if (typeof r.purpose !== "string" || !PURPOSE_ASCII_RE.test(r.purpose)) {
+  if (typeof rawPurpose !== "string" || !PURPOSE_ASCII_RE.test(rawPurpose)) {
     throw new Error("purpose must be 1..64 printable ASCII characters");
   }
 
-  const nonce = parseUint256String(r.nonce, "nonce");
-  const deadline = parseUint256String(r.deadline, "deadline");
+  const nonce = parseUint256String(rawNonce, "nonce");
+  const deadline = parseUint256String(rawDeadline, "deadline");
 
-  if (typeof r.payloadHash !== "string" || !BYTES32_RE.test(r.payloadHash)) {
+  if (typeof rawPayloadHash !== "string" || !BYTES32_RE.test(rawPayloadHash)) {
     throw new Error("payloadHash must be a 32-byte 0x-prefixed hex string");
   }
 
-  const keyEpoch = parseUint256String(r.keyEpoch, "keyEpoch");
+  const keyEpoch = parseUint256String(rawKeyEpoch, "keyEpoch");
 
   let decodedFields: Record<string, string> | undefined;
-  if (r.decodedFields !== undefined) {
-    if (!r.decodedFields || typeof r.decodedFields !== "object" || Array.isArray(r.decodedFields)) {
+  if (rawDecodedFields !== undefined) {
+    if (!rawDecodedFields || typeof rawDecodedFields !== "object" || Array.isArray(rawDecodedFields)) {
       throw new Error("decodedFields must be a string-to-string record");
     }
-    const entries = Object.entries(r.decodedFields as Record<string, unknown>);
+    const entries = Object.entries(rawDecodedFields as Record<string, unknown>);
     if (entries.length > 16) {
       throw new Error("decodedFields may contain at most 16 entries");
     }
-    decodedFields = {};
+    decodedFields = Object.create(null) as Record<string, string>;
     for (const [k, v] of entries) {
       if (k.length === 0 || k.length > 64 || typeof v !== "string" || v.length > 256) {
         throw new Error("decodedFields keys (<=64) and values (<=256) must be bounded strings");
@@ -89,12 +97,12 @@ export function validateStructuredRequest(
   }
 
   return {
-    chainId: r.chainId,
-    verifyingContract: r.verifyingContract.toLowerCase() as HexString,
-    purpose: r.purpose,
+    chainId: rawChainId,
+    verifyingContract: rawVerifyingContract.toLowerCase() as HexString,
+    purpose: rawPurpose,
     nonce,
     deadline,
-    payloadHash: r.payloadHash.toLowerCase() as HexString,
+    payloadHash: rawPayloadHash.toLowerCase() as HexString,
     keyEpoch,
     ...(decodedFields ? { decodedFields } : {}),
   };

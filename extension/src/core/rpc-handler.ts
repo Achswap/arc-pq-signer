@@ -27,19 +27,60 @@ import {
   type ArcPQCapabilities,
   type HexString,
 } from "../../../sdk/src/index.js";
-import { ArcPQRpcError, validateTrustedSender, type MinimalMessageSender } from "./origin-guard.js";
-import type { PendingRequestRecord, PendingRequestRegistry } from "./request-registry.js";
+import {
+  ArcPQRpcError,
+  validateTrustedSender,
+  type MinimalMessageSender,
+  type TrustedSenderContext,
+} from "./origin-guard.js";
+import type {
+  PendingRequestPayload,
+  PendingRequestRecord,
+  PendingRequestRegistry,
+} from "./request-registry.js";
 import { toPublicAccount, type VaultKeyRecord, type VaultPlaintext } from "./vault.js";
 
 export const MAX_RAW_MESSAGE_BYTES = 4096;
 export const MAX_HUMAN_SUMMARY_CHARS = 280;
 
+const INTERACTIVE_METHODS = new Set([
+  "arc_pq_connect",
+  "arc_pq_signStructured",
+  "arc_pq_signRaw",
+]);
+
 export interface RpcEngineHost {
   getUnlockedVault(): VaultPlaintext | null;
+  hasInitializedVault(): Promise<boolean>;
   getPermittedOrigins(): Promise<Record<string, { connectedAt: string; keyIds?: string[] }>>;
   revokeOrigin(origin: string): Promise<void>;
   openApprovalPopup(request: PendingRequestRecord): Promise<void>;
   onPendingChanged(): Promise<void>;
+}
+
+async function enqueueInteractiveRequest(args: {
+  internalRequestId: string;
+  trusted: TrustedSenderContext;
+  payload: PendingRequestPayload;
+  registry: PendingRequestRegistry;
+  host: RpcEngineHost;
+  now: number;
+}): Promise<unknown> {
+  const { internalRequestId, trusted, payload, registry, host, now } = args;
+  const { record, promise } = registry.create(internalRequestId, trusted, payload, now);
+  // Prevent unhandled rejection if the record is rejected while awaiting popup launch.
+  promise.catch(() => {});
+  try {
+    await host.onPendingChanged();
+    await host.openApprovalPopup(record);
+  } catch (err) {
+    const code =
+      err instanceof ArcPQRpcError ? err.code : ARC_PQ_ERROR_CODES.REQUEST_INVALIDATED;
+    const msg = err instanceof Error ? err.message : "Failed to open approval popup";
+    registry.reject(record.requestId, code, msg);
+    await host.onPendingChanged().catch(() => {});
+  }
+  return promise;
 }
 
 function sanitizeUntrustedSummary(raw: unknown): string | null {
@@ -135,7 +176,10 @@ export function buildCapabilities(developerModeEnabled: boolean): ArcPQCapabilit
 }
 
 export async function handlePageRpcRequest(args: {
-  requestId: string;
+  /** Trusted extension-generated internal request ID; if omitted, a fresh CSPRNG UUID is generated. */
+  internalRequestId?: string;
+  /** Untrusted page-supplied requestId (NEVER used as a registry key). */
+  requestId?: string;
   method: string;
   params?: unknown;
   sender: MinimalMessageSender | undefined;
@@ -143,14 +187,19 @@ export async function handlePageRpcRequest(args: {
   host: RpcEngineHost;
   now?: number;
 }): Promise<unknown> {
-  const { requestId, method, params, sender, registry, host } = args;
+  const { method, params, sender, registry, host } = args;
+  const internalRequestId = args.internalRequestId || globalThis.crypto.randomUUID();
   const now = args.now ?? Date.now();
-  const trusted = validateTrustedSender(sender);
+  const trusted = validateTrustedSender(sender, {
+    requireActiveTab: INTERACTIVE_METHODS.has(method),
+  });
 
   const vault = host.getUnlockedVault();
 
   if (method === "arc_pq_getCapabilities") {
-    return buildCapabilities(Boolean(vault?.settings.developerMode));
+    const perms = await host.getPermittedOrigins();
+    const isPermitted = Boolean(perms[trusted.origin]);
+    return buildCapabilities(isPermitted && Boolean(vault?.settings.developerMode));
   }
 
   if (method === "arc_pq_disconnect") {
@@ -184,15 +233,21 @@ export async function handlePageRpcRequest(args: {
       );
     }
 
-    const { record, promise } = registry.create(
-      requestId,
+    if (!(await host.hasInitializedVault())) {
+      throw new ArcPQRpcError(
+        ARC_PQ_ERROR_CODES.VAULT_LOCKED,
+        "Arc PQ Signer vault is not initialized. Open the extension to create a vault first.",
+      );
+    }
+
+    return enqueueInteractiveRequest({
+      internalRequestId,
       trusted,
-      { kind: "connect", requestedSpecVersion },
+      payload: { kind: "connect", requestedSpecVersion },
+      registry,
+      host,
       now,
-    );
-    await host.onPendingChanged();
-    await host.openApprovalPopup(record);
-    return promise;
+    });
   }
 
   if (method === "arc_pq_signStructured" || method === "arc_pq_signRaw") {
@@ -230,10 +285,10 @@ export async function handlePageRpcRequest(args: {
         );
       }
 
-      const { record, promise } = registry.create(
-        requestId,
+      return enqueueInteractiveRequest({
+        internalRequestId,
         trusted,
-        {
+        payload: {
           kind: "signStructured",
           keyId: keyRecord.keyId,
           publicKey: keyRecord.publicKeyHex,
@@ -254,11 +309,10 @@ export async function handlePageRpcRequest(args: {
           untrustedHumanSummary,
           hedging,
         },
+        registry,
+        host,
         now,
-      );
-      await host.onPendingChanged();
-      await host.openApprovalPopup(record);
-      return promise;
+      });
     }
 
     // arc_pq_signRaw — gated strictly behind Developer Mode
@@ -279,10 +333,10 @@ export async function handlePageRpcRequest(args: {
       );
     }
 
-    const { record, promise } = registry.create(
-      requestId,
+    return enqueueInteractiveRequest({
+      internalRequestId,
       trusted,
-      {
+      payload: {
         kind: "signRaw",
         keyId: keyRecord.keyId,
         publicKey: keyRecord.publicKeyHex,
@@ -293,11 +347,10 @@ export async function handlePageRpcRequest(args: {
         hedging,
         isOpaqueBlindSign: true,
       },
+      registry,
+      host,
       now,
-    );
-    await host.onPendingChanged();
-    await host.openApprovalPopup(record);
-    return promise;
+    });
   }
 
   throw new ArcPQRpcError(

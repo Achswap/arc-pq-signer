@@ -12,12 +12,53 @@
 
 import type { PendingRequestRecord } from "../core/request-registry.js";
 
-const requestId = new URLSearchParams(window.location.search).get("requestId") || "";
+export const APPROVE_GUARD_MS = 400;
+export const MAX_SAFE_DATE_SECONDS = 8_640_000_000_000n;
+
+/**
+ * Formats a canonical uint256 Unix deadline string safely using BigInt arithmetic.
+ * Guards `.toISOString()` against out-of-range JS Date values (e.g., `type(uint256).max`).
+ */
+export function formatDeadlineDisplay(
+  deadlineStr: string,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): string {
+  const dl = BigInt(deadlineStr);
+  const isExpired = dl > 0n && dl < BigInt(nowSec);
+  if (isExpired) {
+    return `${deadlineStr} (EXPIRED!)`;
+  }
+  if (dl === 0n) {
+    return `${deadlineStr} (NO EXPIRY)`;
+  }
+  if (dl <= MAX_SAFE_DATE_SECONDS) {
+    return `${deadlineStr} (${new Date(Number(dl) * 1000).toISOString()})`;
+  }
+  return `${deadlineStr} (FAR FUTURE / NO EFFECTIVE EXPIRY)`;
+}
+
+const requestId =
+  typeof window !== "undefined"
+    ? new URLSearchParams(window.location.search).get("requestId") || ""
+    : "";
 let pending: PendingRequestRecord | null = null;
 let unlocked = false;
 let busyText: string | null = null;
 let errorText: string | null = null;
 let blindAckChecked = false;
+let approveGuardUntil = Date.now() + APPROVE_GUARD_MS;
+let approveGuardTimer: ReturnType<typeof setTimeout> | null = null;
+
+function armApproveGuard(): void {
+  approveGuardUntil = Date.now() + APPROVE_GUARD_MS;
+  if (approveGuardTimer !== null) {
+    clearTimeout(approveGuardTimer);
+  }
+  approveGuardTimer = setTimeout(() => {
+    approveGuardTimer = null;
+    render();
+  }, APPROVE_GUARD_MS + 10);
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -147,12 +188,27 @@ function render() {
 
   if (!unlocked) {
     const passInput = el("input", { type: "password", placeholder: "Enter vault passphrase" });
+    const rejectLockedBtn = el("button", { class: "btn btn-danger", type: "button", disabled: Boolean(busyText) }, "Reject Request");
+    rejectLockedBtn.addEventListener("click", async () => {
+      try {
+        await sendUiCmd("REJECT_REQUEST", { requestId });
+        window.close();
+      } catch (e) {
+        errorText = e instanceof Error ? e.message : "Reject failed";
+        render();
+      }
+    });
     const unlockForm = el(
       "form",
       { class: "card" },
       el("div", { class: "section-title" }, "Unlock Vault to Review & Approve"),
       passInput,
-      el("button", { class: "btn btn-primary", type: "submit" }, "Unlock"),
+      el(
+        "div",
+        { class: "row" },
+        rejectLockedBtn,
+        el("button", { class: "btn btn-primary", type: "submit", disabled: Boolean(busyText) }, "Unlock"),
+      ),
     );
     unlockForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -191,9 +247,7 @@ function render() {
   } else if (payload.kind === "signStructured") {
     const s = payload.structured;
     const nowSec = Math.floor(Date.now() / 1000);
-    const deadlineNum = Number(s.deadline);
     const isZeroContract = s.verifyingContract === "0x0000000000000000000000000000000000000000";
-    const isExpired = deadlineNum > 0 && deadlineNum < nowSec;
 
     const details = el(
       "div",
@@ -209,7 +263,7 @@ function render() {
       kvRow("Verifying Contract", s.verifyingContract + (isZeroContract ? " (ZERO ADDRESS — OFF-CONTRACT)" : "")),
       kvRow("Purpose", s.purpose, false),
       kvRow("Nonce", s.nonce),
-      kvRow("Deadline (Unix)", s.deadline + (isExpired ? " (EXPIRED!)" : s.deadline === "0" ? " (NO EXPIRY)" : ` (${new Date(deadlineNum * 1000).toISOString()})`)),
+      kvRow("Deadline (Unix)", formatDeadlineDisplay(s.deadline, nowSec)),
       kvRow("Key Epoch", s.keyEpoch),
       kvRow("Payload Hash (32 B)", s.payloadHash),
       kvRow("Signing Public Key (32 B)", payload.publicKey),
@@ -267,7 +321,11 @@ function render() {
     }
   });
 
-  const approveDisabled = Boolean(busyText) || (payload.kind === "signRaw" && !blindAckChecked);
+  const isGuardActive = Date.now() < approveGuardUntil;
+  const approveDisabled =
+    isGuardActive ||
+    Boolean(busyText) ||
+    (payload.kind === "signRaw" && !blindAckChecked);
   const approveLabel =
     payload.kind === "connect" ? "Approve Connection" : "Sign with SLH-DSA-SHA2-128s";
   const approveBtn = el(
@@ -276,6 +334,7 @@ function render() {
     approveLabel,
   );
   approveBtn.addEventListener("click", async () => {
+    if (Date.now() < approveGuardUntil) return;
     busyText =
       payload.kind === "connect"
         ? "Granting origin permission..."
@@ -309,7 +368,20 @@ async function loadPending() {
   } catch (e) {
     errorText = e instanceof Error ? e.message : "Failed to load request";
   }
+  armApproveGuard();
   render();
 }
 
-void loadPending();
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  window.addEventListener("focus", () => {
+    armApproveGuard();
+    render();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      armApproveGuard();
+      render();
+    }
+  });
+  void loadPending();
+}

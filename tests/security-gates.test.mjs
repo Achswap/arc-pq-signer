@@ -30,6 +30,8 @@ await build({
     "origin-guard": path.join(ROOT, "extension/src/core/origin-guard.ts"),
     "request-registry": path.join(ROOT, "extension/src/core/request-registry.ts"),
     "rpc-handler": path.join(ROOT, "extension/src/core/rpc-handler.ts"),
+    approve: path.join(ROOT, "extension/src/ui/approve.ts"),
+    background: path.join(ROOT, "extension/src/background/index.ts"),
   },
   outdir: coreBundleDir,
   bundle: true,
@@ -43,7 +45,198 @@ const vaultMod = await import(`file:///${path.join(coreBundleDir, "vault.js").re
 const originMod = await import(`file:///${path.join(coreBundleDir, "origin-guard.js").replace(/\\/g, "/")}`);
 const regMod = await import(`file:///${path.join(coreBundleDir, "request-registry.js").replace(/\\/g, "/")}`);
 const rpcMod = await import(`file:///${path.join(coreBundleDir, "rpc-handler.js").replace(/\\/g, "/")}`);
+const approveMod = await import(`file:///${path.join(coreBundleDir, "approve.js").replace(/\\/g, "/")}`);
 const sdkMod = await import(`file:///${path.join(ROOT, "sdk/dist/index.js").replace(/\\/g, "/")}`);
+const BACKGROUND_BUNDLE_URL = `file:///${path.join(coreBundleDir, "background.js").replace(/\\/g, "/")}`;
+
+let bgInstanceSeq = 0;
+
+/**
+ * Boots an isolated instance of the real MV3 background service worker with a controllable Chrome API mock.
+ */
+async function bootMockBackground(opts = {}) {
+  const extId = "arc-pq-test-ext-id";
+  const extBase = `chrome-extension://${extId}/`;
+  const localStore = new Map(Object.entries(opts.initialLocal ?? {}));
+  const sessionStore = new Map(Object.entries(opts.initialSession ?? {}));
+  const alarms = new Map();
+  const listeners = {
+    onInstalled: [],
+    onStartup: [],
+    onAlarm: [],
+    onTabRemoved: [],
+    onTabUpdated: [],
+    onWindowRemoved: [],
+    onMessage: [],
+  };
+  const createdWindows = [];
+  const removedWindows = [];
+  let nextWinId = 100;
+  let offscreenCloseCount = 0;
+  let offscreenCreateCount = 0;
+
+  function pickKeys(store, keys) {
+    if (keys === undefined || keys === null) {
+      return Object.fromEntries(store.entries());
+    }
+    const list = Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : Object.keys(keys);
+    const out = {};
+    for (const k of list) {
+      if (store.has(k)) out[k] = store.get(k);
+    }
+    return out;
+  }
+
+  let sessionGetHook = opts.sessionGetHook ?? null;
+  let cryptoWorkerHook = opts.cryptoWorkerHook ?? null;
+  let windowCreateHook = opts.windowCreateHook ?? null;
+  let keygenSeq = 1;
+
+  const mockChrome = {
+    storage: {
+      local: {
+        setAccessLevel: async () => {},
+        get: async (keys) => pickKeys(localStore, keys),
+        set: async (items) => {
+          for (const [k, v] of Object.entries(items)) localStore.set(k, v);
+        },
+        remove: async (keys) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) localStore.delete(k);
+        },
+      },
+      session: {
+        setAccessLevel: async () => {},
+        get: async (keys) => {
+          if (sessionGetHook) {
+            const hook = sessionGetHook;
+            sessionGetHook = null;
+            await hook();
+          }
+          return pickKeys(sessionStore, keys);
+        },
+        set: async (items) => {
+          for (const [k, v] of Object.entries(items)) sessionStore.set(k, v);
+        },
+        remove: async (keys) => {
+          for (const k of Array.isArray(keys) ? keys : [keys]) sessionStore.delete(k);
+        },
+      },
+    },
+    alarms: {
+      clear: async (name) => alarms.delete(name),
+      create: (name, info) => alarms.set(name, info),
+      onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) },
+    },
+    tabs: {
+      onRemoved: { addListener: (fn) => listeners.onTabRemoved.push(fn) },
+      onUpdated: { addListener: (fn) => listeners.onTabUpdated.push(fn) },
+    },
+    windows: {
+      create: async (createData) => {
+        if (windowCreateHook) {
+          await windowCreateHook(createData);
+        }
+        const win = { id: nextWinId++, url: createData.url };
+        createdWindows.push(win);
+        return win;
+      },
+      remove: async (id) => {
+        removedWindows.push(id);
+      },
+      update: async () => ({}),
+      onRemoved: { addListener: (fn) => listeners.onWindowRemoved.push(fn) },
+    },
+    offscreen: {
+      Reason: { WORKERS: "WORKERS" },
+      createDocument: async () => {
+        offscreenCreateCount++;
+      },
+      closeDocument: async () => {
+        offscreenCloseCount++;
+      },
+    },
+    runtime: {
+      id: extId,
+      getURL: (rel) => `${extBase}${rel}`,
+      getContexts: async () => [],
+      sendMessage: async (msg) => {
+        if (msg?.target === "ARC_PQ_OFFSCREEN") {
+          if (cryptoWorkerHook) {
+            return await cryptoWorkerHook(msg.payload);
+          }
+          if (msg.payload.op === "keygen") {
+            const fill = String((keygenSeq++) % 9 + 1).repeat(2);
+            return {
+              ok: true,
+              result: {
+                publicKeyHex: "0x" + fill.repeat(32),
+                secretKeyHex: "0x" + fill.repeat(64),
+              },
+            };
+          }
+          if (msg.payload.op === "sign") {
+            return {
+              ok: true,
+              result: {
+                signatureHex: "0x" + "aa".repeat(7856),
+                durationMs: 5,
+              },
+            };
+          }
+        }
+        return { ok: false, error: "Unhandled mock runtime message" };
+      },
+      onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+      onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
+      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+    },
+  };
+
+  globalThis.chrome = mockChrome;
+  const tag = ++bgInstanceSeq;
+  await import(`${BACKGROUND_BUNDLE_URL}?inst=${tag}`);
+
+  const sendMessage = (message, sender) =>
+    new Promise((resolve) => {
+      for (const fn of listeners.onMessage) {
+        const ret = fn(message, sender, (resp) => resolve(resp));
+        if (ret === true) return;
+      }
+    });
+
+  const uiSender = { id: extId, url: `${extBase}approve.html` };
+  const sendUi = (action, extra = {}) =>
+    sendMessage({ type: "ARC_PQ_UI_CMD", action, ...extra }, uiSender);
+  const sendPageRpc = (requestId, method, params, sender) =>
+    sendMessage({ type: "ARC_PQ_PAGE_RPC", requestId, method, params }, sender);
+
+  return {
+    extId,
+    localStore,
+    sessionStore,
+    listeners,
+    createdWindows,
+    removedWindows,
+    getOffscreenCloseCount: () => offscreenCloseCount,
+    getOffscreenCreateCount: () => offscreenCreateCount,
+    setCryptoWorkerHook: (fn) => { cryptoWorkerHook = fn; },
+    setWindowCreateHook: (fn) => { windowCreateHook = fn; },
+    sendUi,
+    sendPageRpc,
+    fireAlarm: (name) => {
+      for (const fn of listeners.onAlarm) fn({ name });
+    },
+    fireTabRemoved: (tabId) => {
+      for (const fn of listeners.onTabRemoved) fn(tabId);
+    },
+    fireTabUpdated: (tabId, changeInfo) => {
+      for (const fn of listeners.onTabUpdated) fn(tabId, changeInfo);
+    },
+    fireWindowRemoved: (windowId) => {
+      for (const fn of listeners.onWindowRemoved) fn(windowId);
+    },
+  };
+}
 
 test("G1 Vault: encrypt/decrypt round-trip, tamper detection, wrong passphrase, and zeroization", async () => {
   await assert.rejects(() => vaultMod.encryptVault(vaultMod.createEmptyVaultPlaintext(), "short"), /at least 10/);
@@ -98,35 +291,39 @@ test("G1 Vault: encrypt/decrypt round-trip, tamper detection, wrong passphrase, 
   assert.ok(dk.every((b) => b === 0));
 });
 
-test("G1 Origin Guard: rejects iframes, insecure http, file://, data:, null, and mismatched sender origin", () => {
+test("G1 Origin Guard: rejects iframes, insecure http, file://, data:, null, mismatched origin, background tabs, and prerendered docs", () => {
   // Allowed top-level origins
   const okHttps = originMod.validateTrustedSender({
-    tab: { id: 7 },
+    tab: { id: 7, active: true },
     frameId: 0,
     documentId: "doc-1",
+    documentLifecycle: "active",
     url: "https://trade.achswap.app/agent?foo=bar",
     origin: "https://trade.achswap.app",
-  });
+  }, { requireActiveTab: true });
   assert.equal(okHttps.origin, "https://trade.achswap.app");
   assert.equal(okHttps.tabId, 7);
+  assert.equal(okHttps.tabActive, true);
+  assert.equal(okHttps.documentLifecycle, "active");
 
   const okLocal = originMod.validateTrustedSender({
-    tab: { id: 8 },
+    tab: { id: 8, active: true },
     frameId: 0,
     url: "http://localhost:3000/demo",
-  });
+  }, { requireActiveTab: true });
   assert.equal(okLocal.origin, "http://localhost:3000");
 
   // Hostile cases (must all fail with -32004)
   const hostileSenders = [
-    { label: "iframe (frameId=1)", sender: { tab: { id: 1 }, frameId: 1, url: "https://trade.achswap.app/" } },
-    { label: "missing frameId", sender: { tab: { id: 1 }, url: "https://trade.achswap.app/" } },
+    { label: "iframe (frameId=1)", sender: { tab: { id: 1, active: true }, frameId: 1, url: "https://trade.achswap.app/" } },
+    { label: "missing frameId", sender: { tab: { id: 1, active: true }, url: "https://trade.achswap.app/" } },
     { label: "no tab", sender: { frameId: 0, url: "https://trade.achswap.app/" } },
-    { label: "plain http non-localhost", sender: { tab: { id: 1 }, frameId: 0, url: "http://evil.example.com/" } },
-    { label: "file:// URL", sender: { tab: { id: 1 }, frameId: 0, url: "file:///C:/Users/test.html" } },
-    { label: "data: URL", sender: { tab: { id: 1 }, frameId: 0, url: "data:text/html,<script>alert(1)</script>" } },
-    { label: "chrome-extension URL", sender: { tab: { id: 1 }, frameId: 0, url: "chrome-extension://abcdef/x.html" } },
-    { label: "mismatched sender.origin", sender: { tab: { id: 1 }, frameId: 0, url: "https://evil.com/", origin: "https://trade.achswap.app" } },
+    { label: "plain http non-localhost", sender: { tab: { id: 1, active: true }, frameId: 0, url: "http://evil.example.com/" } },
+    { label: "file:// URL", sender: { tab: { id: 1, active: true }, frameId: 0, url: "file:///C:/Users/test.html" } },
+    { label: "data: URL", sender: { tab: { id: 1, active: true }, frameId: 0, url: "data:text/html,<script>alert(1)</script>" } },
+    { label: "chrome-extension URL", sender: { tab: { id: 1, active: true }, frameId: 0, url: "chrome-extension://abcdef/x.html" } },
+    { label: "mismatched sender.origin", sender: { tab: { id: 1, active: true }, frameId: 0, url: "https://evil.com/", origin: "https://trade.achswap.app" } },
+    { label: "prerendered document", sender: { tab: { id: 1, active: true }, frameId: 0, documentLifecycle: "prerender", url: "https://trade.achswap.app/" } },
   ];
 
   for (const h of hostileSenders) {
@@ -134,6 +331,18 @@ test("G1 Origin Guard: rejects iframes, insecure http, file://, data:, null, and
       () => originMod.validateTrustedSender(h.sender),
       (err) => err instanceof originMod.ArcPQRpcError && err.code === sdkMod.ARC_PQ_ERROR_CODES.UNTRUSTED_ORIGIN_OR_FRAME,
       `Expected -32004 for ${h.label}`,
+    );
+  }
+
+  // EXT-04: Interactive requests must originate from an active foreground tab
+  for (const bgSender of [
+    { tab: { id: 1, active: false }, frameId: 0, url: "https://trade.achswap.app/" },
+    { tab: { id: 1 }, frameId: 0, url: "https://trade.achswap.app/" },
+    { tab: { id: 1, active: true }, frameId: 0, documentLifecycle: "cached", url: "https://trade.achswap.app/" },
+  ]) {
+    assert.throws(
+      () => originMod.validateTrustedSender(bgSender, { requireActiveTab: true }),
+      (err) => err instanceof originMod.ArcPQRpcError && err.code === sdkMod.ARC_PQ_ERROR_CODES.UNTRUSTED_ORIGIN_OR_FRAME,
     );
   }
 });
@@ -210,12 +419,13 @@ test("G1 RPC Handler: enforces origin auth, trusted digest computation, dev-key 
   const reg = new regMod.PendingRequestRegistry();
   const host = {
     getUnlockedVault: () => vault,
+    hasInitializedVault: async () => true,
     getPermittedOrigins: async () => perms,
     revokeOrigin: async (o) => { delete perms[o]; },
     openApprovalPopup: async (rec) => { openedPopups.push(rec); },
     onPendingChanged: async () => {},
   };
-  const sender = { tab: { id: 3 }, frameId: 0, url: "https://app.example.com/swap" };
+  const sender = { tab: { id: 3, active: true }, frameId: 0, url: "https://app.example.com/swap" };
 
   // Capabilities leak zero keys
   const caps = await rpcMod.handlePageRpcRequest({
@@ -289,11 +499,12 @@ test("G1 RPC Handler: enforces origin auth, trusted digest computation, dev-key 
   });
   await new Promise((r) => setTimeout(r, 10));
   const pendingRec = openedPopups[openedPopups.length - 1];
+  assert.notEqual(pendingRec.requestId, "s-ok", "Registry MUST NOT be keyed on untrusted page requestId");
   assert.equal(pendingRec.origin, "https://app.example.com");
   assert.equal(pendingRec.payload.kind, "signStructured");
   assert.equal(pendingRec.payload.computedDigestHex, sdkMod.computeArcPQDigestV1(structured).digestHex);
   assert.equal(pendingRec.payload.untrustedHumanSummary, "Malicious claim: swap 1 USDC");
-  reg.reject("s-ok", sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED, "Rejected");
+  reg.reject(pendingRec.requestId, sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED, "Rejected");
   await assert.rejects(() => signPromise, (e) => e.code === sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED);
 
   // Enable developerMode -> arc_pq_signRaw queues with isOpaqueBlindSign: true, oversized still rejected
@@ -321,10 +532,452 @@ test("G1 RPC Handler: enforces origin auth, trusted digest computation, dev-key 
   });
   await new Promise((r) => setTimeout(r, 10));
   const rawRec = openedPopups[openedPopups.length - 1];
+  assert.notEqual(rawRec.requestId, "raw-ok");
   assert.equal(rawRec.payload.kind, "signRaw");
   assert.equal(rawRec.payload.isOpaqueBlindSign, true);
-  reg.reject("raw-ok", sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED, "Rejected");
+  reg.reject(rawRec.requestId, sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED, "Rejected");
   await assert.rejects(() => rawPromise);
+});
+
+test("EXT-01: internalRequestId isolation, inFlight duplicate rejection, object identity, and post-sign revalidation", async () => {
+  // 1. Registry-level inFlight & strict object identity check
+  const reg = new regMod.PendingRequestRegistry();
+  const sCtx = {
+    origin: "https://trade.achswap.app",
+    tabId: 2,
+    frameId: 0,
+    documentId: "d1",
+    url: "https://trade.achswap.app/",
+  };
+  const r1 = reg.create("internal-uuid-1", sCtx, { kind: "connect", requestedSpecVersion: "0.1.0" });
+  assert.equal(r1.record.inFlight, false);
+  assert.strictEqual(reg.markInFlight("internal-uuid-1"), r1.record);
+  assert.equal(r1.record.inFlight, true);
+  assert.equal(reg.markInFlight("internal-uuid-1"), null, "Second markInFlight must fail immediately");
+  // Strict object identity mismatch must NOT resolve
+  const fakeClone = { ...r1.record };
+  assert.equal(reg.resolve("internal-uuid-1", { ok: true }, sCtx.origin, fakeClone), false);
+  assert.equal(reg.resolve("internal-uuid-1", { ok: true }, sCtx.origin, r1.record), true);
+  await r1.promise;
+
+  // 2. Full background service worker E2E: internalRequestId + duplicate APPROVE_REQUEST + post-sign lock/unlock generation revalidation
+  const bg = await bootMockBackground();
+  const initRes = await bg.sendUi("INIT_VAULT", { passphrase: "correct-horse-battery-staple" });
+  assert.equal(initRes.ok, true);
+
+  const pageSender = { tab: { id: 42, active: true }, frameId: 0, url: "https://dapp.example.com/trade" };
+
+  // Connect with page-controlled requestId -> extension generates separate internalRequestId
+  const connectPromise = bg.sendPageRpc("attacker-fixed-id", "arc_pq_connect", [], pageSender);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bg.createdWindows.length, 1);
+  const connectInternalId = new URL(bg.createdWindows[0].url).searchParams.get("requestId");
+  assert.ok(connectInternalId && connectInternalId !== "attacker-fixed-id");
+
+  const approveConnect = await bg.sendUi("APPROVE_REQUEST", { requestId: connectInternalId });
+  assert.equal(approveConnect.ok, true);
+  const connectResp = await connectPromise;
+  assert.equal(connectResp.ok, true);
+  assert.equal(connectResp.requestId, "attacker-fixed-id");
+
+  // Start structured signing and pause inside callCryptoWorker
+  let resolveSlowSign;
+  bg.setCryptoWorkerHook(async (payload) => {
+    if (payload.op === "sign") {
+      return await new Promise((resolve) => {
+        resolveSlowSign = () =>
+          resolve({ ok: true, result: { signatureHex: "0x" + "bb".repeat(7856), durationMs: 12000 } });
+      });
+    }
+    return { ok: true, result: {} };
+  });
+
+  const structured = {
+    chainId: 5042,
+    verifyingContract: "0x0000000000000000000000000000000000005042",
+    purpose: "EXT01_TEST",
+    nonce: "1",
+    deadline: "1893456000",
+    payloadHash: "0x" + "cd".repeat(32),
+    keyEpoch: "0",
+  };
+  const signPagePromise = bg.sendPageRpc("fixed-sign-id", "arc_pq_signStructured", [{ structured }], pageSender);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bg.createdWindows.length, 2);
+  const signInternalId = new URL(bg.createdWindows[1].url).searchParams.get("requestId");
+  assert.ok(signInternalId && signInternalId !== "fixed-sign-id");
+
+  // Kick off APPROVE_REQUEST #1 (now paused inside callCryptoWorker with inFlight = true)
+  const approve1Promise = bg.sendUi("APPROVE_REQUEST", { requestId: signInternalId });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Duplicate APPROVE_REQUEST #2 MUST be rejected immediately
+  const approve2Resp = await bg.sendUi("APPROVE_REQUEST", { requestId: signInternalId });
+  assert.equal(approve2Resp.ok, false);
+  assert.match(approve2Resp.error, /already in progress/i);
+
+  // Lock vault mid-signing -> must abort offscreen doc & bump vaultGeneration
+  const lockResp = await bg.sendUi("LOCK_VAULT");
+  assert.equal(lockResp.ok, true);
+  assert.ok(bg.getOffscreenCloseCount() >= 1, "lockVault must call chrome.offscreen.closeDocument()");
+
+  // Even if user unlocks again BEFORE delayed worker returns, vaultGeneration mismatch MUST discard signature!
+  const unlockResp = await bg.sendUi("UNLOCK_VAULT", { passphrase: "correct-horse-battery-staple" });
+  assert.equal(unlockResp.ok, true);
+
+  resolveSlowSign();
+  const approve1Resp = await approve1Promise;
+  assert.equal(approve1Resp.ok, false, "Delayed signature after lock/unlock generation bump MUST be discarded");
+  const signPageResp = await signPagePromise;
+  assert.equal(signPageResp.ok, false);
+  assert.equal(signPageResp.error.code, sdkMod.ARC_PQ_ERROR_CODES.REQUEST_INVALIDATED);
+});
+
+test("EXT-02: lock generation prevents stale session hydration and tab/alarm listeners await ensureInitialized", async () => {
+  // 1. Stale wakeup hydration race against idle lock alarm
+  let releaseSessionGet;
+  const staleVault = vaultMod.createEmptyVaultPlaintext();
+  const bg1 = await bootMockBackground({
+    initialSession: {
+      arc_pq_session_vault_v1: staleVault,
+      arc_pq_session_dkey_v1: {
+        keyHex: "0x" + "11".repeat(32),
+        saltHex: "0x" + "22".repeat(16),
+        iterations: 600_000,
+      },
+    },
+    sessionGetHook: () =>
+      new Promise((resolve) => {
+        releaseSessionGet = resolve;
+      }),
+  });
+
+  // Fire idle lock alarm BEFORE chrome.storage.session.get resolves!
+  bg1.fireAlarm("arc_pq_idle_lock");
+  releaseSessionGet();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const stateAfterAlarm = await bg1.sendUi("GET_STATE");
+  assert.equal(stateAfterAlarm.ok, true);
+  assert.equal(stateAfterAlarm.result.unlocked, false, "Stale session hydration MUST NOT resurrect unlocked vault");
+  assert.equal(bg1.sessionStore.has("arc_pq_session_vault_v1"), false);
+
+  // 2. tabs.onRemoved fired during cold wakeup MUST await ensureInitialized before invalidating persisted requests
+  let releaseTabSessionGet;
+  const persistedPending = {
+    requestId: "persisted-tab77-req",
+    origin: "https://trade.achswap.app",
+    tabId: 77,
+    documentId: "doc-77",
+    url: "https://trade.achswap.app/",
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60_000,
+    payload: { kind: "connect", requestedSpecVersion: "0.1.0" },
+    inFlight: false,
+  };
+  const bg2 = await bootMockBackground({
+    initialSession: {
+      arc_pq_session_pending_v1: [persistedPending],
+    },
+    sessionGetHook: () =>
+      new Promise((resolve) => {
+        releaseTabSessionGet = resolve;
+      }),
+  });
+
+  bg2.fireTabRemoved(77);
+  releaseTabSessionGet();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const stateAfterTabClose = await bg2.sendUi("GET_STATE");
+  assert.equal(stateAfterTabClose.ok, true);
+  assert.equal(stateAfterTabClose.result.pendingRequests.length, 0, "Tab close during wakeup must invalidate persisted request");
+});
+
+test("EXT-03: disabling developerMode rejects pending signRaw and dev-key requests and switches activeKeyId off dev key", async () => {
+  const bg = await bootMockBackground();
+  const initRes = await bg.sendUi("INIT_VAULT", { passphrase: "correct-horse-battery-staple" });
+  assert.equal(initRes.ok, true);
+  const normalKeyId = initRes.result.activeKeyId;
+  const normalPublicKey = initRes.result.accounts[0].publicKey;
+
+  // Enable dev mode & derive a deterministic dev test key (becomes activeKeyId)
+  await bg.sendUi("UPDATE_SETTINGS", { developerMode: true });
+  const devRes = await bg.sendUi("IMPORT_DEV_SEED_KEY", {
+    label: "DEV KEY",
+    seed48Hex: "0x" + "33".repeat(48),
+  });
+  assert.equal(devRes.ok, true);
+  const devKeyId = devRes.result.activeKeyId;
+  const devAccount = devRes.result.accounts.find((a) => a.keyId === devKeyId);
+  assert.equal(devAccount.isDevTestKey, true);
+  assert.notEqual(devKeyId, normalKeyId);
+
+  // Connect origin
+  const pageSender = { tab: { id: 55, active: true }, frameId: 0, url: "https://dev.example.com/" };
+  const connP = bg.sendPageRpc("c-dev", "arc_pq_connect", [], pageSender);
+  await new Promise((r) => setTimeout(r, 10));
+  const connId = new URL(bg.createdWindows[0].url).searchParams.get("requestId");
+  await bg.sendUi("APPROVE_REQUEST", { requestId: connId });
+  await connP;
+
+  const structured = {
+    chainId: 5042,
+    verifyingContract: "0x0000000000000000000000000000000000005042",
+    purpose: "EXT03_TEST",
+    nonce: "1",
+    deadline: "1893456000",
+    payloadHash: "0x" + "ef".repeat(32),
+    keyEpoch: "0",
+  };
+
+  // Enqueue 3 pending requests: signRaw, dev-key signStructured, normal-key signStructured
+  const rawP = bg.sendPageRpc("r1", "arc_pq_signRaw", [{ messageHex: "0xdeadbeef" }], pageSender);
+  const devStructP = bg.sendPageRpc("r2", "arc_pq_signStructured", [{ structured, publicKey: devAccount.publicKey }], pageSender);
+  const normStructP = bg.sendPageRpc("r3", "arc_pq_signStructured", [{ structured, publicKey: normalPublicKey }], pageSender);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Disable Developer Mode!
+  const updated = await bg.sendUi("UPDATE_SETTINGS", { developerMode: false });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.result.settings.developerMode, false);
+  assert.equal(updated.result.activeKeyId, normalKeyId, "activeKeyId MUST switch away from dev test key to first non-dev key");
+
+  // Pending signRaw and dev-key structured requests MUST be rejected with BLIND_SIGNING_DISABLED
+  const rawResp = await rawP;
+  assert.equal(rawResp.ok, false);
+  assert.equal(rawResp.error.code, sdkMod.ARC_PQ_ERROR_CODES.BLIND_SIGNING_DISABLED);
+
+  const devStructResp = await devStructP;
+  assert.equal(devStructResp.ok, false);
+  assert.equal(devStructResp.error.code, sdkMod.ARC_PQ_ERROR_CODES.BLIND_SIGNING_DISABLED);
+
+  // Normal-key structured request remains pending until rejected/approved
+  assert.equal(updated.result.pendingRequests.length, 1);
+  assert.equal(updated.result.pendingRequests[0].payload.isDevTestKey, false);
+  await bg.sendUi("REJECT_REQUEST", { requestId: updated.result.pendingRequests[0].requestId });
+  const normResp = await normStructP;
+  assert.equal(normResp.ok, false);
+  assert.equal(normResp.error.code, sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED);
+});
+
+test("EXT-04: rejects background tabs/prerender on interactive RPCs, serializes popups, and enforces 400ms clickjacking guard", async () => {
+  const bg = await bootMockBackground();
+  await bg.sendUi("INIT_VAULT", { passphrase: "correct-horse-battery-staple" });
+
+  // Background tab (active: false) MUST be rejected on interactive methods with -32004
+  const bgTabSender = { tab: { id: 9, active: false }, frameId: 0, url: "https://bg.example.com/" };
+  const bgConnect = await bg.sendPageRpc("bg-1", "arc_pq_connect", [], bgTabSender);
+  assert.equal(bgConnect.ok, false);
+  assert.equal(bgConnect.error.code, sdkMod.ARC_PQ_ERROR_CODES.UNTRUSTED_ORIGIN_OR_FRAME);
+
+  // Prerendered document MUST be rejected with -32004
+  const prerenderSender = {
+    tab: { id: 10, active: true },
+    frameId: 0,
+    documentLifecycle: "prerender",
+    url: "https://pre.example.com/",
+  };
+  const preConnect = await bg.sendPageRpc("pre-1", "arc_pq_connect", [], prerenderSender);
+  assert.equal(preConnect.ok, false);
+  assert.equal(preConnect.error.code, sdkMod.ARC_PQ_ERROR_CODES.UNTRUSTED_ORIGIN_OR_FRAME);
+
+  // Non-interactive getCapabilities from background tab still works
+  const bgCaps = await bg.sendPageRpc("bg-cap", "arc_pq_getCapabilities", [], bgTabSender);
+  assert.equal(bgCaps.ok, true);
+
+  // Serialized approval popup queue: 2 concurrent connect requests spawn ONLY 1 window initially
+  const fgSender = { tab: { id: 11, active: true }, frameId: 0, url: "https://fg.example.com/" };
+  const p1 = bg.sendPageRpc("q1", "arc_pq_connect", [], fgSender);
+  const p2 = bg.sendPageRpc("q2", "arc_pq_connect", [], fgSender);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bg.createdWindows.length, 1, "At most ONE approval popup may be open at a time");
+
+  // Closing window #1 rejects request #1 with USER_REJECTED and opens window #2 for request #2
+  bg.fireWindowRemoved(bg.createdWindows[0].id);
+  const r1 = await p1;
+  assert.equal(r1.ok, false);
+  assert.equal(r1.error.code, sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED);
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bg.createdWindows.length, 2, "Queued request #2 must open once popup #1 closes");
+
+  bg.fireWindowRemoved(bg.createdWindows[1].id);
+  const r2 = await p2;
+  assert.equal(r2.ok, false);
+  assert.equal(r2.error.code, sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED);
+
+  // 400ms clickjacking guard constant pinned in approve.ts
+  assert.equal(approveMod.APPROVE_GUARD_MS, 400);
+});
+
+test("EXT-05: uninitialized connect rejected, popup open failure cleans registry, and locked vault allows GET/REJECT pending", async () => {
+  // 1. Direct RPC handler: uninitialized vault rejects arc_pq_connect with VAULT_LOCKED (4900)
+  const reg = new regMod.PendingRequestRegistry();
+  const sender = { tab: { id: 20, active: true }, frameId: 0, url: "https://app.example.com/" };
+  await assert.rejects(
+    () =>
+      rpcMod.handlePageRpcRequest({
+        method: "arc_pq_connect",
+        sender,
+        registry: reg,
+        host: {
+          getUnlockedVault: () => null,
+          hasInitializedVault: async () => false,
+          getPermittedOrigins: async () => ({}),
+          revokeOrigin: async () => {},
+          openApprovalPopup: async () => { throw new Error("Should not open"); },
+          onPendingChanged: async () => {},
+        },
+      }),
+    (e) => e.code === sdkMod.ARC_PQ_ERROR_CODES.VAULT_LOCKED,
+  );
+  assert.equal(reg.list().length, 0);
+
+  // 2. Direct RPC handler: popup open failure cleans registry so records NEVER leak
+  await assert.rejects(
+    () =>
+      rpcMod.handlePageRpcRequest({
+        method: "arc_pq_connect",
+        sender,
+        registry: reg,
+        host: {
+          getUnlockedVault: () => null,
+          hasInitializedVault: async () => true,
+          getPermittedOrigins: async () => ({}),
+          revokeOrigin: async () => {},
+          openApprovalPopup: async () => { throw new Error("Chrome popup blocked"); },
+          onPendingChanged: async () => {},
+        },
+      }),
+    (e) => e.code === sdkMod.ARC_PQ_ERROR_CODES.REQUEST_INVALIDATED,
+  );
+  assert.equal(reg.list().length, 0, "Failed popup open MUST clean up registry record");
+
+  // 3. Full background E2E: uninitialized connect -> VAULT_LOCKED; initialized + locked -> GET_PENDING & REJECT work!
+  const bg = await bootMockBackground();
+  const uninitResp = await bg.sendPageRpc("u1", "arc_pq_connect", [], sender);
+  assert.equal(uninitResp.ok, false);
+  assert.equal(uninitResp.error.code, sdkMod.ARC_PQ_ERROR_CODES.VAULT_LOCKED);
+  assert.equal(bg.createdWindows.length, 0);
+
+  await bg.sendUi("INIT_VAULT", { passphrase: "correct-horse-battery-staple" });
+  await bg.sendUi("LOCK_VAULT");
+
+  const lockedConnectP = bg.sendPageRpc("l1", "arc_pq_connect", [], sender);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bg.createdWindows.length, 1);
+  const lockedInternalId = new URL(bg.createdWindows[0].url).searchParams.get("requestId");
+
+  const getPendingResp = await bg.sendUi("GET_PENDING_REQUEST", { requestId: lockedInternalId });
+  assert.equal(getPendingResp.ok, true, "GET_PENDING_REQUEST must succeed while vault is locked");
+  assert.equal(getPendingResp.result.unlocked, false);
+  assert.equal(getPendingResp.result.request.requestId, lockedInternalId);
+
+  const rejectLockedResp = await bg.sendUi("REJECT_REQUEST", { requestId: lockedInternalId });
+  assert.equal(rejectLockedResp.ok, true, "REJECT_REQUEST must succeed while vault is locked");
+
+  const lockedConnectResp = await lockedConnectP;
+  assert.equal(lockedConnectResp.ok, false);
+  assert.equal(lockedConnectResp.error.code, sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED);
+});
+
+test("EXT-06: BigInt deadline comparison and uint256.max formatting avoid Date RangeError", () => {
+  const maxUint256 = ((1n << 256n) - 1n).toString();
+  const nowSec = 1_700_000_000;
+
+  assert.equal(
+    approveMod.formatDeadlineDisplay(maxUint256, nowSec),
+    `${maxUint256} (FAR FUTURE / NO EFFECTIVE EXPIRY)`,
+  );
+  assert.equal(
+    approveMod.formatDeadlineDisplay("8640000000001", nowSec),
+    "8640000000001 (FAR FUTURE / NO EFFECTIVE EXPIRY)",
+  );
+  assert.equal(
+    approveMod.formatDeadlineDisplay("8640000000000", nowSec),
+    "8640000000000 (+275760-09-13T00:00:00.000Z)",
+  );
+  assert.equal(approveMod.formatDeadlineDisplay("0", nowSec), "0 (NO EXPIRY)");
+  assert.equal(approveMod.formatDeadlineDisplay("1600000000", nowSec), "1600000000 (EXPIRED!)");
+  assert.equal(
+    approveMod.formatDeadlineDisplay("1893456000", nowSec),
+    "1893456000 (2030-01-01T00:00:00.000Z)",
+  );
+});
+
+test("EXT-07: unconnected arc_pq_getCapabilities hides developerModeEnabled while connected origin sees true", async () => {
+  const vault = vaultMod.createEmptyVaultPlaintext();
+  vault.settings.developerMode = true;
+  const perms = {};
+  const reg = new regMod.PendingRequestRegistry();
+  const host = {
+    getUnlockedVault: () => vault,
+    hasInitializedVault: async () => true,
+    getPermittedOrigins: async () => perms,
+    revokeOrigin: async (o) => { delete perms[o]; },
+    openApprovalPopup: async () => {},
+    onPendingChanged: async () => {},
+  };
+
+  const unconnectedSender = { tab: { id: 1, active: true }, frameId: 0, url: "https://untrusted.example.com/" };
+  const trustedSender = { tab: { id: 2, active: true }, frameId: 0, url: "https://connected.example.com/" };
+
+  const capsUnconnected = await rpcMod.handlePageRpcRequest({
+    method: "arc_pq_getCapabilities",
+    sender: unconnectedSender,
+    registry: reg,
+    host,
+  });
+  assert.equal(capsUnconnected.developerModeEnabled, false, "Unconnected origin must never see developerModeEnabled=true");
+
+  perms["https://connected.example.com"] = { connectedAt: new Date().toISOString() };
+  const capsConnected = await rpcMod.handlePageRpcRequest({
+    method: "arc_pq_getCapabilities",
+    sender: trustedSender,
+    registry: reg,
+    host,
+  });
+  assert.equal(capsConnected.developerModeEnabled, true);
+
+  // Other unconnected origins still see false
+  const capsStillHidden = await rpcMod.handlePageRpcRequest({
+    method: "arc_pq_getCapabilities",
+    sender: unconnectedSender,
+    registry: reg,
+    host,
+  });
+  assert.equal(capsStillHidden.developerModeEnabled, false);
+});
+
+test("Hardening: validateStructuredRequest single-read getters + null-prototype decodedFields + offscreen/popup checks", () => {
+  let purposeReads = 0;
+  const hostileReq = {
+    chainId: 5042,
+    verifyingContract: "0x0000000000000000000000000000000000005042",
+    get purpose() {
+      purposeReads++;
+      return purposeReads === 1 ? "SAFE_PURPOSE" : "MUTATED_EVIL_PURPOSE";
+    },
+    nonce: "1",
+    deadline: "1893456000",
+    payloadHash: "0x" + "12".repeat(32),
+    keyEpoch: "0",
+    decodedFields: JSON.parse('{"__proto__":"harmless","action":"swap"}'),
+  };
+
+  const validated = sdkMod.validateStructuredRequest(hostileReq);
+  assert.equal(purposeReads, 1, "Each request field must be read exactly once");
+  assert.equal(validated.purpose, "SAFE_PURPOSE");
+  assert.equal(Object.getPrototypeOf(validated.decodedFields), null, "decodedFields copy must use Object.create(null)");
+  assert.equal(validated.decodedFields.action, "swap");
+  assert.equal(({}).harmless, undefined);
+
+  // Verify offscreen sender URL prefix check and popup Playground DEV TEST KEY badge are present in built bundles
+  const offscreenSrc = fs.readFileSync(path.join(EXT_DIST, "offscreen.js"), "utf8");
+  assert.ok(offscreenSrc.includes("chrome.runtime.getURL"), "offscreen.js must verify chrome.runtime.getURL prefix");
+  const popupSrc = fs.readFileSync(path.join(EXT_DIST, "popup.js"), "utf8");
+  assert.ok(popupSrc.includes("isDevTestKey") && popupSrc.includes("DEV TEST KEY"));
 });
 
 test("G1 & G2 Static Bundle Audit: strict MV3 manifest, zero innerHTML, zero EIP-6963 pollution, zero content storage access", () => {

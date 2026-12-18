@@ -30,7 +30,14 @@ function getWorker(): Worker {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (sender.id !== chrome.runtime.id || sender.tab) {
+  if (sender.tab) {
+    return false;
+  }
+  if (sender.id !== chrome.runtime.id) {
+    return false;
+  }
+  const extPrefix = chrome.runtime.getURL("");
+  if (sender.url && !sender.url.startsWith(extPrefix)) {
     return false;
   }
   if (!message || message.target !== "ARC_PQ_OFFSCREEN" || !message.payload) {

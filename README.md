@@ -28,7 +28,7 @@ Empirically verified via read-only `eth_call` / `eth_estimateGas` against live *
 | `extension/` | Strict MV3 Chrome extension (AES-256-GCM + PBKDF2-600k encrypted vault, offscreen Web Worker crypto, trusted origin/frame binding, anti-blind-signing UI, built-in read-only precompile playground) |
 | `spec/ARC-PQ-PROVIDER-SPEC.md` | Experimental Proposal v0.1.0 for collision-free `arc-pq:*` discovery, canonical `ArcPQDigestV1` digests, and RPC methods |
 | `sdk/` | `@achswap/arc-pq-sdk` TypeScript library (provider discovery, `computeArcPQDigestV1`, verified ABI encoder, read-only `verifyOnArcPrecompile`) |
-| `contracts/` | MIT reference Solidity `IArcPQSignatureVerify.sol` & `ArcPQVerifier.sol` matching the SDK byte-for-byte |
+| `contracts/` | MIT Quantum Arc Solidity suite (`AchPQVerifier.sol`, `AchPQKeyRegistry.sol`, `AchPQSignatureEnforcer.sol`, `AchPQSafeGuard.sol`, interfaces, and `PRIVILEGED_SURFACE_INVENTORY.md`) matching the SDK byte-for-byte |
 | `test-vectors/` | Deterministic positive & negative `SLH-DSA-SHA2-128s` + `ArcPQDigestV1` test vectors cross-verified across `@noble/post-quantum`, OpenSSL 3.5+, and Arc Mainnet |
 | `benchmarks/` | Reproducible client/server signing, verification, KDF, and Arc gas/USDC cost benchmarks (`RESULTS.md`) |
 | `examples/demo-dapp/` | Minimal standalone developer demo dApp proving collision-free discovery alongside EIP-6963 wallets |

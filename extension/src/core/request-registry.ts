@@ -52,6 +52,7 @@ export interface PendingRequestRecord {
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly payload: PendingRequestPayload;
+  inFlight: boolean;
 }
 
 type ResolverEntry = {
@@ -106,6 +107,7 @@ export class PendingRequestRegistry {
       createdAt: now,
       expiresAt: now + REQUEST_TTL_MS,
       payload,
+      inFlight: false,
     };
 
     let entry!: ResolverEntry;
@@ -127,14 +129,30 @@ export class PendingRequestRegistry {
     return this.resolvers.has(requestId);
   }
 
+  markInFlight(requestId: string, now: number = Date.now()): PendingRequestRecord | null {
+    this.pruneExpired(now);
+    const rec = this.records.get(requestId);
+    if (!rec || rec.inFlight) return null;
+    rec.inFlight = true;
+    return rec;
+  }
+
   list(now: number = Date.now()): PendingRequestRecord[] {
     this.pruneExpired(now);
     return Array.from(this.records.values());
   }
 
-  resolve(requestId: string, value: unknown, expectedOrigin?: string): boolean {
+  resolve(
+    requestId: string,
+    value: unknown,
+    expectedOrigin?: string,
+    expectedRecord?: PendingRequestRecord,
+  ): boolean {
     const rec = this.records.get(requestId);
     if (!rec) return false;
+    if (expectedRecord && rec !== expectedRecord) {
+      return false;
+    }
     if (expectedOrigin && rec.origin !== expectedOrigin) {
       return false;
     }
@@ -192,6 +210,22 @@ export class PendingRequestRegistry {
     return invalidated;
   }
 
+  invalidateDeveloperModeRequests(
+    reason = "Developer Mode disabled",
+  ): string[] {
+    const invalidated: string[] = [];
+    for (const [id, rec] of this.records.entries()) {
+      const isDevOnly =
+        rec.payload.kind === "signRaw" ||
+        ("isDevTestKey" in rec.payload && rec.payload.isDevTestKey === true);
+      if (isDevOnly) {
+        invalidated.push(id);
+        this.reject(id, ARC_PQ_ERROR_CODES.BLIND_SIGNING_DISABLED, reason);
+      }
+    }
+    return invalidated;
+  }
+
   invalidateAll(reason = "Vault locked"): string[] {
     const ids = Array.from(this.records.keys());
     for (const id of ids) {
@@ -208,7 +242,7 @@ export class PendingRequestRegistry {
     this.records.clear();
     for (const rec of records) {
       if (rec && typeof rec.requestId === "string" && now < rec.expiresAt) {
-        this.records.set(rec.requestId, rec);
+        this.records.set(rec.requestId, { ...rec, inFlight: false });
       }
     }
   }

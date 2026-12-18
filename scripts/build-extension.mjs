@@ -106,6 +106,7 @@ fs.rmSync(OUT_DIR, { recursive: true, force: true });
 fs.mkdirSync(path.join(OUT_DIR, "icons"), { recursive: true });
 
 const common = {
+  absWorkingDir: ROOT,
   bundle: true,
   minify: false,
   sourcemap: false,

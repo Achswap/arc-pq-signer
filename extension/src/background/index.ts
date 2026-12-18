@@ -37,6 +37,7 @@ import {
   toPublicAccount,
   zeroizeBytes,
   type EncryptedVaultBlob,
+  type VaultKeyRecord,
   type VaultPlaintext,
 } from "../core/vault.js";
 
@@ -63,7 +64,14 @@ let cachedVault: VaultPlaintext | null = null;
 let cachedDerivedKey: Uint8Array | null = null;
 let cachedSalt: Uint8Array | null = null;
 let cachedIterations: number = VAULT_PBKDF2_ITERATIONS;
+let vaultGeneration = 0;
 let initializedPromise: Promise<void> | null = null;
+
+// Serialized approval popup management (EXT-04 & EXT-05): at most one popup open at a time.
+let activePopupWindowId: number | null = null;
+let openingPopupRequestId: string | null = null;
+const popupRequestMap = new Map<number, string>();
+const approvalPopupQueue: string[] = [];
 
 async function enforceTrustedStorageAccess(): Promise<void> {
   try {
@@ -81,12 +89,17 @@ async function enforceTrustedStorageAccess(): Promise<void> {
 async function ensureInitialized(): Promise<void> {
   if (!initializedPromise) {
     initializedPromise = (async () => {
+      const initGen = vaultGeneration;
       await enforceTrustedStorageAccess();
       const session = await chrome.storage.session.get([
         SESSION_UNLOCKED_VAULT,
         SESSION_DERIVED_KEY,
         SESSION_PENDING_REQS,
       ]);
+      // EXT-02: Never overwrite state with stale wakeup hydration if lockVault/RESET_VAULT ran concurrently.
+      if (vaultGeneration !== initGen) {
+        return;
+      }
       const dk = session[SESSION_DERIVED_KEY] as SessionDerivedKeyMeta | undefined;
       if (session[SESSION_UNLOCKED_VAULT] && dk?.keyHex && dk?.saltHex) {
         cachedVault = session[SESSION_UNLOCKED_VAULT] as VaultPlaintext;
@@ -142,13 +155,33 @@ async function resetIdleLockAlarm(minutes: number): Promise<void> {
   chrome.alarms.create(IDLE_LOCK_ALARM, { delayInMinutes: clamped });
 }
 
+async function closeOffscreenDocumentSafely(): Promise<void> {
+  if (typeof chrome.offscreen?.closeDocument === "function") {
+    await chrome.offscreen.closeDocument().catch(() => {});
+  }
+}
+
 async function lockVault(reason = "Vault locked"): Promise<void> {
+  vaultGeneration++;
   cachedVault = null;
   zeroizeBytes(cachedDerivedKey);
   zeroizeBytes(cachedSalt);
   cachedDerivedKey = null;
   cachedSalt = null;
   registry.invalidateAll(reason);
+
+  approvalPopupQueue.length = 0;
+  const openWinIds = Array.from(popupRequestMap.keys());
+  popupRequestMap.clear();
+  activePopupWindowId = null;
+  openingPopupRequestId = null;
+
+  await closeOffscreenDocumentSafely();
+  for (const winId of openWinIds) {
+    if (typeof chrome.windows?.remove === "function") {
+      await chrome.windows.remove(winId).catch(() => {});
+    }
+  }
   await chrome.alarms.clear(IDLE_LOCK_ALARM);
   await chrome.storage.session.remove([
     SESSION_UNLOCKED_VAULT,
@@ -160,6 +193,11 @@ async function lockVault(reason = "Vault locked"): Promise<void> {
 async function getVaultBlob(): Promise<EncryptedVaultBlob | null> {
   const data = await chrome.storage.local.get(STORAGE_VAULT_BLOB);
   return (data[STORAGE_VAULT_BLOB] as EncryptedVaultBlob | undefined) ?? null;
+}
+
+async function hasInitializedVault(): Promise<boolean> {
+  if (cachedVault) return true;
+  return Boolean(await getVaultBlob());
 }
 
 async function getPermittedOrigins(): Promise<Record<string, OriginPermission>> {
@@ -220,15 +258,140 @@ async function callCryptoWorker<T>(payload: Record<string, unknown>): Promise<T>
   return resp.result as T;
 }
 
+async function launchPopupForRequest(internalRequestId: string): Promise<void> {
+  const rec = registry.get(internalRequestId);
+  if (!rec) return;
+  openingPopupRequestId = internalRequestId;
+  const url = chrome.runtime.getURL(`approve.html?requestId=${encodeURIComponent(internalRequestId)}`);
+  try {
+    const win = await chrome.windows.create({
+      url,
+      type: "popup",
+      width: 440,
+      height: 680,
+      focused: true,
+    });
+    if (typeof win?.id !== "number") {
+      throw new Error("Approval popup window did not return a valid ID");
+    }
+    if (!registry.get(internalRequestId)) {
+      if (typeof chrome.windows?.remove === "function") {
+        await chrome.windows.remove(win.id).catch(() => {});
+      }
+      if (openingPopupRequestId === internalRequestId) {
+        openingPopupRequestId = null;
+      }
+      void pumpApprovalPopupQueue();
+      return;
+    }
+    activePopupWindowId = win.id;
+    popupRequestMap.set(win.id, internalRequestId);
+  } catch (err) {
+    if (openingPopupRequestId === internalRequestId) {
+      openingPopupRequestId = null;
+    }
+    void pumpApprovalPopupQueue();
+    throw err;
+  } finally {
+    if (openingPopupRequestId === internalRequestId) {
+      openingPopupRequestId = null;
+    }
+  }
+}
+
 async function openApprovalPopup(request: PendingRequestRecord): Promise<void> {
-  const url = chrome.runtime.getURL(`approve.html?requestId=${encodeURIComponent(request.requestId)}`);
-  await chrome.windows.create({
-    url,
-    type: "popup",
-    width: 440,
-    height: 680,
-    focused: true,
-  });
+  if (activePopupWindowId !== null || openingPopupRequestId !== null) {
+    if (!approvalPopupQueue.includes(request.requestId)) {
+      approvalPopupQueue.push(request.requestId);
+    }
+    return;
+  }
+  await launchPopupForRequest(request.requestId);
+}
+
+async function pumpApprovalPopupQueue(): Promise<void> {
+  while (
+    activePopupWindowId === null &&
+    openingPopupRequestId === null &&
+    approvalPopupQueue.length > 0
+  ) {
+    const nextId = approvalPopupQueue.shift()!;
+    const rec = registry.get(nextId);
+    if (!rec) continue;
+    try {
+      await launchPopupForRequest(nextId);
+      return;
+    } catch (err) {
+      registry.reject(
+        nextId,
+        ARC_PQ_ERROR_CODES.REQUEST_INVALIDATED,
+        err instanceof Error ? err.message : "Failed to open approval popup",
+      );
+      await persistPendingSnapshot();
+    }
+  }
+}
+
+async function handleRequestFinished(internalRequestId: string): Promise<void> {
+  const qIdx = approvalPopupQueue.indexOf(internalRequestId);
+  if (qIdx >= 0) {
+    approvalPopupQueue.splice(qIdx, 1);
+  }
+  for (const [winId, reqId] of popupRequestMap.entries()) {
+    if (reqId === internalRequestId) {
+      popupRequestMap.delete(winId);
+      if (activePopupWindowId === winId) {
+        activePopupWindowId = null;
+      }
+    }
+  }
+  await pumpApprovalPopupQueue();
+}
+
+async function handleInvalidatedRequests(invalidatedIds: string[]): Promise<void> {
+  if (invalidatedIds.length === 0) return;
+  const idSet = new Set(invalidatedIds);
+  for (let i = approvalPopupQueue.length - 1; i >= 0; i--) {
+    if (idSet.has(approvalPopupQueue[i]!)) {
+      approvalPopupQueue.splice(i, 1);
+    }
+  }
+  const staleWindowIds: number[] = [];
+  for (const [winId, reqId] of popupRequestMap.entries()) {
+    if (idSet.has(reqId)) {
+      popupRequestMap.delete(winId);
+      if (activePopupWindowId === winId) {
+        activePopupWindowId = null;
+      }
+      staleWindowIds.push(winId);
+    }
+  }
+  for (const winId of staleWindowIds) {
+    if (typeof chrome.windows?.remove === "function") {
+      await chrome.windows.remove(winId).catch(() => {});
+    }
+  }
+  await pumpApprovalPopupQueue();
+}
+
+async function handleApprovalPopupClosed(windowId: number): Promise<void> {
+  const mappedRequestId = popupRequestMap.get(windowId);
+  popupRequestMap.delete(windowId);
+  if (activePopupWindowId === windowId) {
+    activePopupWindowId = null;
+  }
+  if (mappedRequestId) {
+    const rec = registry.get(mappedRequestId);
+    if (rec && !rec.inFlight) {
+      registry.reject(
+        mappedRequestId,
+        ARC_PQ_ERROR_CODES.USER_REJECTED,
+        "Approval popup closed by user",
+      );
+      await persistPendingSnapshot();
+    }
+  }
+  await pumpApprovalPopupQueue();
 }
 
 function getVisibleAccounts(vault: VaultPlaintext): ArcPQAccount[] {
@@ -268,36 +431,59 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
   }
 
   if (action === "INIT_VAULT") {
+    const startGen = vaultGeneration;
     const passphrase = String(cmd.passphrase || "");
     const existing = await getVaultBlob();
     if (existing) throw new Error("Vault already exists");
     const salt = randomBytes(VAULT_SALT_BYTES);
     const derivedKey = await exportDerivedKeyBytes(passphrase, salt, VAULT_PBKDF2_ITERATIONS);
-    const vault = createEmptyVaultPlaintext();
-    const keypair = await callCryptoWorker<{ publicKeyHex: HexString; secretKeyHex: HexString }>({
-      op: "keygen",
-    });
-    const rec = createKeyRecordFromRaw({
-      label: String(cmd.initialLabel || "Primary Arc PQ Key"),
-      publicKey: hexToBytes(keypair.publicKeyHex, "pk"),
-      secretKey: hexToBytes(keypair.secretKeyHex, "sk"),
-      isDevTestKey: false,
-    });
-    vault.keys.push(rec);
-    vault.activeKeyId = rec.keyId;
-    cachedVault = vault;
-    cachedDerivedKey = derivedKey;
-    cachedSalt = salt;
-    cachedIterations = VAULT_PBKDF2_ITERATIONS;
-    await persistEncryptedVault();
-    return buildUiState();
+    try {
+      const vault = createEmptyVaultPlaintext();
+      const keypair = await callCryptoWorker<{ publicKeyHex: HexString; secretKeyHex: HexString }>({
+        op: "keygen",
+      });
+      const pkBytes = hexToBytes(keypair.publicKeyHex, "pk");
+      const skBytes = hexToBytes(keypair.secretKeyHex, "sk");
+      let rec: VaultKeyRecord;
+      try {
+        rec = createKeyRecordFromRaw({
+          label: String(cmd.initialLabel || "Primary Arc PQ Key"),
+          publicKey: pkBytes,
+          secretKey: skBytes,
+          isDevTestKey: false,
+        });
+      } finally {
+        zeroizeBytes(skBytes);
+      }
+      if (vaultGeneration !== startGen) {
+        throw new Error("Vault state changed while initializing");
+      }
+      vault.keys.push(rec);
+      vault.activeKeyId = rec.keyId;
+      cachedVault = vault;
+      cachedDerivedKey = derivedKey;
+      cachedSalt = salt;
+      cachedIterations = VAULT_PBKDF2_ITERATIONS;
+      await persistEncryptedVault();
+      return buildUiState();
+    } catch (err) {
+      if (cachedDerivedKey !== derivedKey) zeroizeBytes(derivedKey);
+      if (cachedSalt !== salt) zeroizeBytes(salt);
+      throw err;
+    }
   }
 
   if (action === "UNLOCK_VAULT") {
+    const startGen = vaultGeneration;
     const passphrase = String(cmd.passphrase || "");
     const blob = await getVaultBlob();
     if (!blob) throw new Error("No vault initialized");
     const opened = await decryptVaultWithKeyExport(blob, passphrase);
+    if (vaultGeneration !== startGen) {
+      zeroizeBytes(opened.rawKeyBytes);
+      zeroizeBytes(opened.salt);
+      throw new Error("Vault state changed while unlocking");
+    }
     cachedVault = opened.plaintext;
     cachedDerivedKey = opened.rawKeyBytes;
     cachedSalt = opened.salt;
@@ -312,9 +498,41 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
   }
 
   if (action === "RESET_VAULT") {
+    vaultGeneration++;
     await lockVault("Vault reset");
+    await closeOffscreenDocumentSafely();
     await chrome.storage.local.remove([STORAGE_VAULT_BLOB, STORAGE_PERMISSIONS]);
     return buildUiState();
+  }
+
+  // EXT-05: Allow viewing/rejecting pending requests while locked so approve.html can render unlock/reject UI.
+  if (action === "GET_PENDING_REQUEST") {
+    const requestId = String(cmd.requestId || "");
+    return { request: registry.get(requestId), unlocked: Boolean(cachedVault) };
+  }
+
+  if (action === "REJECT_REQUEST") {
+    const requestId = String(cmd.requestId || "");
+    registry.reject(requestId, ARC_PQ_ERROR_CODES.USER_REJECTED, "User rejected request");
+    await handleRequestFinished(requestId);
+    await persistPendingSnapshot();
+    return { rejected: true };
+  }
+
+  if (action === "OPEN_PENDING_POPUP") {
+    const requestId = String(cmd.requestId || "");
+    const req = registry.get(requestId);
+    if (!req) {
+      throw new Error("Pending request no longer exists");
+    }
+    if (activePopupWindowId !== null) {
+      if (typeof chrome.windows?.update === "function") {
+        await chrome.windows.update(activePopupWindowId, { focused: true }).catch(() => {});
+      }
+      return { focusedExisting: true };
+    }
+    await openApprovalPopup(req);
+    return { opened: true };
   }
 
   // All commands below require an unlocked vault
@@ -322,18 +540,32 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     throw new Error("Vault is locked");
   }
   await resetIdleLockAlarm(cachedVault.settings.idleLockMinutes);
+  if (!cachedVault) {
+    throw new Error("Vault is locked");
+  }
 
   if (action === "GENERATE_KEY") {
+    const startGen = vaultGeneration;
     const label = String(cmd.label || `Arc PQ Key #${cachedVault.keys.length + 1}`);
     const keypair = await callCryptoWorker<{ publicKeyHex: HexString; secretKeyHex: HexString }>({
       op: "keygen",
     });
-    const rec = createKeyRecordFromRaw({
-      label,
-      publicKey: hexToBytes(keypair.publicKeyHex, "pk"),
-      secretKey: hexToBytes(keypair.secretKeyHex, "sk"),
-      isDevTestKey: false,
-    });
+    const pkBytes = hexToBytes(keypair.publicKeyHex, "pk");
+    const skBytes = hexToBytes(keypair.secretKeyHex, "sk");
+    let rec: VaultKeyRecord;
+    try {
+      rec = createKeyRecordFromRaw({
+        label,
+        publicKey: pkBytes,
+        secretKey: skBytes,
+        isDevTestKey: false,
+      });
+    } finally {
+      zeroizeBytes(skBytes);
+    }
+    if (vaultGeneration !== startGen || !cachedVault) {
+      throw new Error("Vault locked while generating key");
+    }
     cachedVault.keys.push(rec);
     cachedVault.activeKeyId = rec.keyId;
     await persistEncryptedVault();
@@ -341,6 +573,7 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
   }
 
   if (action === "IMPORT_DEV_SEED_KEY") {
+    const startGen = vaultGeneration;
     if (!cachedVault.settings.developerMode) {
       throw new Error("Enable Developer Mode before deriving deterministic test-seed keys");
     }
@@ -350,12 +583,22 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
       op: "keygen",
       seed48Hex,
     });
-    const rec = createKeyRecordFromRaw({
-      label,
-      publicKey: hexToBytes(keypair.publicKeyHex, "pk"),
-      secretKey: hexToBytes(keypair.secretKeyHex, "sk"),
-      isDevTestKey: true,
-    });
+    const pkBytes = hexToBytes(keypair.publicKeyHex, "pk");
+    const skBytes = hexToBytes(keypair.secretKeyHex, "sk");
+    let rec: VaultKeyRecord;
+    try {
+      rec = createKeyRecordFromRaw({
+        label,
+        publicKey: pkBytes,
+        secretKey: skBytes,
+        isDevTestKey: true,
+      });
+    } finally {
+      zeroizeBytes(skBytes);
+    }
+    if (vaultGeneration !== startGen || !cachedVault || !cachedVault.settings.developerMode) {
+      throw new Error("Vault locked or Developer Mode disabled while deriving test-seed key");
+    }
     cachedVault.keys.push(rec);
     cachedVault.activeKeyId = rec.keyId;
     await persistEncryptedVault();
@@ -366,17 +609,39 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     const keyId = String(cmd.keyId || "");
     const match = cachedVault.keys.find((k) => k.keyId === keyId);
     if (!match) throw new Error("Unknown keyId");
+    if (match.isDevTestKey && !cachedVault.settings.developerMode) {
+      throw new Error("Enable Developer Mode before activating a deterministic test-seed key");
+    }
     cachedVault.activeKeyId = match.keyId;
     await persistEncryptedVault();
     return buildUiState();
   }
 
   if (action === "UPDATE_SETTINGS") {
+    let disabledDevMode = false;
     if (typeof cmd.developerMode === "boolean") {
+      if (cmd.developerMode === false) {
+        disabledDevMode = true;
+      }
       cachedVault.settings.developerMode = cmd.developerMode;
     }
     if (typeof cmd.idleLockMinutes === "number" && Number.isFinite(cmd.idleLockMinutes)) {
       cachedVault.settings.idleLockMinutes = Math.max(1, Math.min(120, Math.round(cmd.idleLockMinutes)));
+    }
+    // EXT-03: Disabling Developer Mode immediately rejects pending raw/dev-key requests and switches activeKeyId off dev keys.
+    if (disabledDevMode) {
+      const invalidated = registry.invalidateDeveloperModeRequests(
+        "Developer Mode disabled; pending raw/dev-key requests rejected",
+      );
+      if (invalidated.length > 0) {
+        await handleInvalidatedRequests(invalidated);
+        await persistPendingSnapshot();
+      }
+      const activeKey = cachedVault.keys.find((k) => k.keyId === cachedVault!.activeKeyId);
+      if (activeKey?.isDevTestKey) {
+        const firstNonDev = cachedVault.keys.find((k) => !k.isDevTestKey);
+        cachedVault.activeKeyId = firstNonDev ? firstNonDev.keyId : null;
+      }
     }
     await persistEncryptedVault();
     return buildUiState();
@@ -385,7 +650,10 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
   if (action === "REVOKE_ORIGIN") {
     const origin = String(cmd.origin || "");
     await revokeOrigin(origin);
-    registry.invalidateByOrigin(origin, "Permission revoked by user");
+    const invalidated = registry.invalidateByOrigin(origin, "Permission revoked by user");
+    if (invalidated.length > 0) {
+      await handleInvalidatedRequests(invalidated);
+    }
     await persistPendingSnapshot();
     return buildUiState();
   }
@@ -440,56 +708,117 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     };
   }
 
-  if (action === "GET_PENDING_REQUEST") {
-    const requestId = String(cmd.requestId || "");
-    return { request: registry.get(requestId), unlocked: Boolean(cachedVault) };
-  }
-
-  if (action === "REJECT_REQUEST") {
-    const requestId = String(cmd.requestId || "");
-    registry.reject(requestId, ARC_PQ_ERROR_CODES.USER_REJECTED, "User rejected request");
-    await persistPendingSnapshot();
-    return { rejected: true };
-  }
-
   if (action === "APPROVE_REQUEST") {
-    const requestId = String(cmd.requestId || "");
+    const internalRequestId = String(cmd.requestId || "");
     const blindAck = Boolean(cmd.blindSignAcknowledged);
-    const req = registry.get(requestId);
+    const req = registry.get(internalRequestId);
     if (!req) {
       throw new Error("Request expired, already resolved, or invalidated by tab navigation");
     }
-    if (!registry.hasLiveResolver(requestId)) {
+    if (req.inFlight) {
+      throw new Error("Approval is already in progress for this request");
+    }
+    if (!registry.hasLiveResolver(internalRequestId)) {
       registry.reject(
-        requestId,
+        internalRequestId,
         ARC_PQ_ERROR_CODES.REQUEST_INVALIDATED,
         "Service worker restarted before approval; please retry from the page",
       );
+      await handleRequestFinished(internalRequestId);
       await persistPendingSnapshot();
       throw new Error("Extension service worker restarted before approval. Please retry the request from the page.");
     }
 
     const payload = req.payload;
-    if (payload.kind === "connect") {
-      await grantOrigin(req.origin);
-      const result = {
-        origin: req.origin,
-        accounts: getVisibleAccounts(cachedVault),
-      };
-      registry.resolve(requestId, result, req.origin);
-      await persistPendingSnapshot();
-      return { approved: true, result };
-    }
-
     if (payload.kind === "signRaw" && !blindAck) {
       throw new Error("Explicit blind-signing acknowledgement is required");
     }
 
+    if (payload.kind === "connect") {
+      const marked = registry.markInFlight(internalRequestId);
+      if (!marked || marked !== req) {
+        throw new Error("Approval is already in progress or request expired");
+      }
+      const startGen = vaultGeneration;
+      await grantOrigin(req.origin);
+      if (
+        vaultGeneration !== startGen ||
+        cachedVault === null ||
+        registry.get(internalRequestId) !== req
+      ) {
+        await revokeOrigin(req.origin).catch(() => {});
+        throw new Error("Vault locked or request invalidated during connection approval");
+      }
+      const result = {
+        origin: req.origin,
+        accounts: getVisibleAccounts(cachedVault),
+      };
+      const resolved = registry.resolve(internalRequestId, result, req.origin, req);
+      if (!resolved) {
+        await revokeOrigin(req.origin).catch(() => {});
+        throw new Error("Request invalidated before connection approval could complete");
+      }
+      await handleRequestFinished(internalRequestId);
+      await persistPendingSnapshot();
+      return { approved: true, result };
+    }
+
     const keyRec = cachedVault.keys.find((k) => k.keyId === payload.keyId);
     if (!keyRec) {
-      registry.reject(requestId, ARC_PQ_ERROR_CODES.VAULT_LOCKED, "Signing key no longer exists");
+      registry.reject(internalRequestId, ARC_PQ_ERROR_CODES.VAULT_LOCKED, "Signing key no longer exists");
+      await handleRequestFinished(internalRequestId);
       await persistPendingSnapshot();
       throw new Error("Signing key no longer exists");
+    }
+
+    // EXT-03: Enforce Developer Mode BEFORE signing for signRaw and dev test keys.
+    if ((payload.kind === "signRaw" || keyRec.isDevTestKey) && !cachedVault.settings.developerMode) {
+      registry.reject(
+        internalRequestId,
+        ARC_PQ_ERROR_CODES.BLIND_SIGNING_DISABLED,
+        "Developer Mode is disabled",
+      );
+      await handleRequestFinished(internalRequestId);
+      await persistPendingSnapshot();
+      throw new Error("Developer Mode is disabled");
+    }
+
+    // EXT-01: Mark inFlight synchronously BEFORE any await to reject duplicate APPROVE_REQUEST calls.
+    const marked = registry.markInFlight(internalRequestId);
+    if (!marked || marked !== req) {
+      throw new Error("Approval is already in progress or request expired");
+    }
+    const startGen = vaultGeneration;
+
+    const permsBefore = await getPermittedOrigins();
+    if (!permsBefore[req.origin]) {
+      if (registry.get(internalRequestId) === req) {
+        registry.reject(
+          internalRequestId,
+          ARC_PQ_ERROR_CODES.UNAUTHORIZED,
+          "Origin permission was revoked",
+        );
+        await handleRequestFinished(internalRequestId);
+        await persistPendingSnapshot();
+      }
+      throw new Error("Origin permission was revoked");
+    }
+    if (
+      vaultGeneration !== startGen ||
+      cachedVault === null ||
+      registry.get(internalRequestId) !== req
+    ) {
+      throw new Error("Vault locked or request invalidated before signing");
+    }
+    if ((payload.kind === "signRaw" || keyRec.isDevTestKey) && !cachedVault.settings.developerMode) {
+      registry.reject(
+        internalRequestId,
+        ARC_PQ_ERROR_CODES.BLIND_SIGNING_DISABLED,
+        "Developer Mode was disabled before signing",
+      );
+      await handleRequestFinished(internalRequestId);
+      await persistPendingSnapshot();
+      throw new Error("Developer Mode was disabled before signing");
     }
 
     const messageHex =
@@ -497,17 +826,58 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
         ? payload.computedDigestHex
         : payload.messageHex;
 
-    const signed = await callCryptoWorker<{ signatureHex: HexString; durationMs: number }>({
-      op: "sign",
-      secretKeyHex: keyRec.secretKeyHex,
-      messageHex,
-      hedging: payload.hedging,
-    });
+    let signed: { signatureHex: HexString; durationMs: number };
+    try {
+      signed = await callCryptoWorker<{ signatureHex: HexString; durationMs: number }>({
+        op: "sign",
+        secretKeyHex: keyRec.secretKeyHex,
+        messageHex,
+        hedging: payload.hedging,
+      });
+    } catch (err) {
+      if (registry.get(internalRequestId) === req) {
+        registry.reject(
+          internalRequestId,
+          ARC_PQ_ERROR_CODES.REQUEST_INVALIDATED,
+          err instanceof Error ? err.message : "Offscreen signing worker failed",
+        );
+        await handleRequestFinished(internalRequestId);
+        await persistPendingSnapshot();
+      }
+      throw err;
+    }
 
-    // Re-check pending validity after ~13s signing in case user closed/navigated tab!
-    const stillValid = registry.get(requestId);
-    if (!stillValid || stillValid.origin !== req.origin) {
-      throw new Error("Originating tab navigated or expired while signing; signature discarded");
+    // EXT-01 & EXT-03: Strict post-sign revalidation after ~13s signing across ALL security invariants.
+    const permsAfter = await getPermittedOrigins();
+    const originStillPermitted = Boolean(permsAfter[req.origin]);
+    const stillSameRecord = registry.get(internalRequestId) === req;
+    const devModeStillAllowed =
+      !(payload.kind === "signRaw" || keyRec.isDevTestKey) ||
+      Boolean(cachedVault?.settings.developerMode);
+
+    if (
+      vaultGeneration !== startGen ||
+      cachedVault === null ||
+      !stillSameRecord ||
+      !originStillPermitted ||
+      !devModeStillAllowed
+    ) {
+      // Discard signature without calling registry.resolve(...)
+      if (stillSameRecord) {
+        const rejectCode = !originStillPermitted
+          ? ARC_PQ_ERROR_CODES.UNAUTHORIZED
+          : !devModeStillAllowed
+            ? ARC_PQ_ERROR_CODES.BLIND_SIGNING_DISABLED
+            : ARC_PQ_ERROR_CODES.REQUEST_INVALIDATED;
+        registry.reject(
+          internalRequestId,
+          rejectCode,
+          "Approval state changed while signing; signature discarded",
+        );
+        await handleRequestFinished(internalRequestId);
+        await persistPendingSnapshot();
+      }
+      throw new Error("Approval state changed while signing; signature discarded");
     }
 
     const calldata = encodeVerifySlhDsaCalldata(
@@ -541,7 +911,11 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
             isDevTestKey: keyRec.isDevTestKey,
           };
 
-    registry.resolve(requestId, result, req.origin);
+    const resolved = registry.resolve(internalRequestId, result, req.origin, req);
+    if (!resolved) {
+      throw new Error("Request invalidated before signature delivery; signature discarded");
+    }
+    await handleRequestFinished(internalRequestId);
     await persistPendingSnapshot();
     return { approved: true, durationMs: signed.durationMs };
   }
@@ -559,52 +933,84 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === IDLE_LOCK_ALARM) {
-    void lockVault("Vault locked after idle timeout");
+    vaultGeneration++;
+    void (async () => {
+      await ensureInitialized();
+      await lockVault("Vault locked after idle timeout");
+    })();
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (registry.invalidateByTab(tabId, "Originating tab closed").length > 0) {
-    void persistPendingSnapshot();
-  }
+  void (async () => {
+    await ensureInitialized();
+    const invalidated = registry.invalidateByTab(tabId, "Originating tab closed");
+    if (invalidated.length > 0) {
+      await handleInvalidatedRequests(invalidated);
+      await persistPendingSnapshot();
+    }
+  })();
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading" || changeInfo.url) {
-    if (registry.invalidateByTab(tabId, "Originating tab navigated before approval").length > 0) {
-      void persistPendingSnapshot();
-    }
+    void (async () => {
+      await ensureInitialized();
+      const invalidated = registry.invalidateByTab(
+        tabId,
+        "Originating tab navigated before approval",
+      );
+      if (invalidated.length > 0) {
+        await handleInvalidatedRequests(invalidated);
+        await persistPendingSnapshot();
+      }
+    })();
   }
+});
+
+chrome.windows.onRemoved.addListener((windowId) => {
+  void (async () => {
+    await ensureInitialized();
+    await handleApprovalPopupClosed(windowId);
+  })();
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
 
   if (message.type === "ARC_PQ_PAGE_RPC") {
+    const pageRequestId = typeof message.requestId === "string" ? message.requestId : "";
+    const internalRequestId = crypto.randomUUID();
     void (async () => {
       try {
         await ensureInitialized();
         const result = await handlePageRpcRequest({
-          requestId: String(message.requestId || ""),
+          internalRequestId,
           method: String(message.method || ""),
           params: message.params,
           sender,
           registry,
           host: {
             getUnlockedVault: () => cachedVault,
+            hasInitializedVault,
             getPermittedOrigins,
             revokeOrigin,
             openApprovalPopup,
             onPendingChanged: persistPendingSnapshot,
           },
         });
-        sendResponse({ ok: true, result });
+        sendResponse({ ok: true, requestId: pageRequestId, result });
       } catch (err) {
         if (err instanceof ArcPQRpcError) {
-          sendResponse({ ok: false, error: { code: err.code, message: err.message } });
+          sendResponse({
+            ok: false,
+            requestId: pageRequestId,
+            error: { code: err.code, message: err.message },
+          });
         } else {
           sendResponse({
             ok: false,
+            requestId: pageRequestId,
             error: {
               code: ARC_PQ_ERROR_CODES.INVALID_PARAMS,
               message: err instanceof Error ? err.message : "Request failed",
@@ -620,6 +1026,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!isTrustedUiSender(sender)) {
       sendResponse({ ok: false, error: "Untrusted sender rejected" });
       return false;
+    }
+    if (message.action === "LOCK_VAULT" || message.action === "RESET_VAULT") {
+      vaultGeneration++;
     }
     void (async () => {
       try {
