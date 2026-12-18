@@ -6,15 +6,25 @@
  */
 
 import crypto from "node:crypto";
+import os from "node:os";
 import { performance } from "node:perf_hooks";
 import { slh_dsa_sha2_128s } from "@noble/post-quantum/slh-dsa.js";
 
-const ITERS = Number(process.env.BENCH_ITERS || 3);
+const OVERRIDE_ITERS = process.env.BENCH_ITERS ? Number(process.env.BENCH_ITERS) : null;
 const msg32 = crypto.createHash("sha256").update("arc-pq-signer-benchmark-v1").digest();
 const { publicKey: pk, secretKey: sk } = slh_dsa_sha2_128s.keygen();
 const sig = slh_dsa_sha2_128s.sign(msg32, sk, { extraEntropy: false });
 
-async function runBench(name, fn, iters = ITERS) {
+function percentile(sorted, p) {
+  const idx = Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1);
+  return sorted[Math.max(0, idx)];
+}
+
+async function runBench(name, fn, defaultIters, warmup = 1) {
+  const iters = OVERRIDE_ITERS ?? defaultIters;
+  for (let w = 0; w < warmup; w++) {
+    await fn();
+  }
   const samples = [];
   for (let i = 0; i < iters; i++) {
     const t0 = performance.now();
@@ -23,33 +33,46 @@ async function runBench(name, fn, iters = ITERS) {
   }
   samples.sort((a, b) => a - b);
   const avg = samples.reduce((a, b) => a + b, 0) / samples.length;
+  const median =
+    samples.length % 2 === 1
+      ? samples[(samples.length - 1) / 2]
+      : (samples[samples.length / 2 - 1] + samples[samples.length / 2]) / 2;
   const row = {
     name,
     iters,
     minMs: Number(samples[0].toFixed(1)),
-    medianMs: Number(samples[Math.floor(samples.length / 2)].toFixed(1)),
+    medianMs: Number(median.toFixed(1)),
+    p95Ms: Number(percentile(samples, 95).toFixed(1)),
     avgMs: Number(avg.toFixed(1)),
     maxMs: Number(samples[samples.length - 1].toFixed(1)),
   };
   console.log(
-    `  ${name.padEnd(32)} median=${String(row.medianMs).padStart(8)}ms  min=${row.minMs}ms  max=${row.maxMs}ms`,
+    `  ${name.padEnd(32)} n=${String(row.iters).padStart(3)}  median=${String(row.medianMs).padStart(8)}ms  p95=${String(row.p95Ms).padStart(8)}ms  min=${row.minMs}ms  max=${row.maxMs}ms`,
   );
   return row;
 }
 
-console.log(`=== Arc PQ Signer Benchmarks (Node ${process.version}, OpenSSL ${process.versions.openssl}, iters=${ITERS}) ===`);
+const cpuModel = (os.cpus()[0]?.model ?? "unknown").trim();
+console.log(`=== Arc PQ Signer Benchmarks ===`);
+console.log(`  CPU:     ${cpuModel} (${os.cpus().length} logical cores, ${os.arch()})`);
+console.log(`  OS/RAM:  ${os.platform()} ${os.release()} · ${Math.round(os.totalmem() / 1024 ** 3)} GB RAM`);
+console.log(`  Runtime: Node ${process.version}, OpenSSL ${process.versions.openssl}`);
+console.log("");
 
-await runBench("noble_slh_dsa_keygen", () => slh_dsa_sha2_128s.keygen());
-await runBench("noble_slh_dsa_sign_det_32B", () => slh_dsa_sha2_128s.sign(msg32, sk, { extraEntropy: false }));
-await runBench("noble_slh_dsa_verify_32B", () => slh_dsa_sha2_128s.verify(sig, msg32, pk));
+await runBench("noble_slh_dsa_keygen", () => slh_dsa_sha2_128s.keygen(), 20, 1);
+await runBench("noble_slh_dsa_sign_det_32B", () => slh_dsa_sha2_128s.sign(msg32, sk, { extraEntropy: false }), 10, 1);
+await runBench("noble_slh_dsa_sign_hedged_32B", () => slh_dsa_sha2_128s.sign(msg32, sk), 10, 1);
+await runBench("noble_slh_dsa_verify_32B", () => slh_dsa_sha2_128s.verify(sig, msg32, pk), 100, 5);
 
 try {
   const osslKp = crypto.generateKeyPairSync("slh-dsa-sha2-128s");
   const osslSig = crypto.sign(null, Buffer.from(msg32), osslKp.privateKey);
-  await runBench("openssl_slh_dsa_keygen", () => crypto.generateKeyPairSync("slh-dsa-sha2-128s"));
-  await runBench("openssl_slh_dsa_sign_32B", () => crypto.sign(null, Buffer.from(msg32), osslKp.privateKey));
+  await runBench("openssl_slh_dsa_keygen", () => crypto.generateKeyPairSync("slh-dsa-sha2-128s"), 30, 2);
+  await runBench("openssl_slh_dsa_sign_32B", () => crypto.sign(null, Buffer.from(msg32), osslKp.privateKey), 25, 2);
   await runBench("openssl_slh_dsa_verify_32B", () =>
     crypto.verify(null, Buffer.from(msg32), osslKp.publicKey, osslSig),
+    100,
+    5,
   );
 } catch {
   console.log("  (OpenSSL native slh-dsa-sha2-128s not available on this Node version)");
@@ -67,4 +90,4 @@ await runBench("webcrypto_pbkdf2_sha256_600k", async () => {
     false,
     ["encrypt", "decrypt"],
   );
-});
+}, 20, 1);

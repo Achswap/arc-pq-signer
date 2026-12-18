@@ -25,20 +25,20 @@ Measured empirically against live **Arc Mainnet (Chain ID `5042`, blocks `#36906
 
 ## 2. Client & Server Signing / Verification Latency
 
-Measured on Windows x64 workstation (Node `v26.3.0`, OpenSSL `3.5.6`, `@noble/post-quantum@0.5.4`, 5 iterations):
+Measured single-threaded on an **AMD Ryzen 5 PRO 3500U w/ Radeon Vega Mobile Gfx** (4 cores / 8 threads, x64, Windows 11 build `26300`, 14 GB usable RAM, Node `v26.3.0`, OpenSSL `3.5.6`, `@noble/post-quantum@0.5.4`, warmups discarded before timing):
 
-| Implementation | Operation | Min | Median | Max |
-|---|---|---:|---:|---:|
-| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `keygen` | 1,691 ms | **1,917 ms** | 1,998 ms |
-| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `sign` (deterministic, 32 B) | 13,577 ms | **13,814 ms** | 14,549 ms |
-| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `sign` (hedged, 32 B) | 12,621 ms | **13,128 ms** | 14,425 ms |
-| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `verify` (32 B) | 5.3 ms | **5.3 ms** | 5.9 ms |
-| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `keygen` | 58.5 ms | **136.5 ms** | 146.2 ms |
-| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `sign` (32 B) | 829.1 ms | **994.7 ms** | 1,058.4 ms |
-| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `verify` (32 B) | 1.1 ms | **1.1 ms** | 1.3 ms |
-| WebCrypto `PBKDF2-SHA-256` (600,000 iters, 3-iter run) | vault unlock / KDF | 319.0 ms | **375.5 ms** | 476.7 ms |
+| Implementation | Operation | Iterations (`n`) | Min | Median | p95 | Max |
+|---|---|---:|---:|---:|---:|---:|
+| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `keygen` | 20 | 811.4 ms | **1,191.6 ms** | 1,425.4 ms | 1,497.4 ms |
+| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `sign` (deterministic, 32 B) | 10 | 7,149.3 ms | **8,547.7 ms** | 9,307.6 ms | 9,307.6 ms |
+| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `sign` (hedged, 32 B) | 10 | 6,267.6 ms | **7,135.7 ms** | 7,963.0 ms | 7,963.0 ms |
+| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `verify` (32 B) | 100 | 4.5 ms | **5.7 ms** | 12.9 ms | 14.7 ms |
+| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `keygen` | 30 | 54.3 ms | **56.2 ms** | 145.7 ms | 146.0 ms |
+| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `sign` (32 B) | 25 | 515.9 ms | **757.6 ms** | 942.3 ms | 944.0 ms |
+| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `verify` (32 B) | 100 | 0.6 ms | **0.8 ms** | 1.2 ms | 1.4 ms |
+| WebCrypto `PBKDF2-SHA-256` (600,000 iters) | vault unlock / KDF | 20 | 132.0 ms | **259.6 ms** | 324.2 ms | 357.0 ms |
 
 ### UX & Architecture Notes
-- Pure-JS `SLH-DSA-SHA2-128s` signing runs inside an **isolated MV3 Offscreen Document / Web Worker** so the browser UI and approval popup remain responsive with a clear progress indicator during the ~10–15 second signature computation.
-- Verification takes only ~5 ms in JS (~1.1 ms in native C), enabling instant local pre-flight checks before any RPC or on-chain call.
-- Run `npm run bench` to reproduce signing, verification, and PBKDF2-SHA-256 (600,000 iterations) vault KDF benchmarks on your own machine.
+- Pure-JS `SLH-DSA-SHA2-128s` signing runs inside an **isolated MV3 Offscreen Document / Web Worker** so the browser UI and approval popup remain responsive with a clear progress indicator (~7–9 s on a laptop Ryzen 5 PRO 3500U, longer on slower CPUs or under load).
+- Verification takes only ~5.7 ms median in JS (~0.8 ms in native C), enabling instant local pre-flight checks before any RPC or on-chain call.
+- Run `npm run bench` (or `BENCH_ITERS=N npm run bench`) to reproduce signing, verification, and PBKDF2-SHA-256 (600,000 iterations) vault KDF benchmarks on your own hardware.
