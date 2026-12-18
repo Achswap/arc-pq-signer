@@ -1,6 +1,6 @@
 # Arc PQ Provider Specification (`arc-pq-v1`)
 
-> **Status:** **Experimental Proposal (v0.1.0)** — Published by **AchSwap Research** under the MIT License.  
+> **Status:** **Experimental Proposal (v0.1.0)** — Published by **AchSwap** under the MIT License.  
 > This document is **NOT** an adopted Ethereum Improvement Proposal (EIP), ERC, W3C standard, or Circle/Arc official specification. Interfaces may change before stabilization.
 
 ---

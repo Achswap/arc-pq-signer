@@ -3,7 +3,7 @@
   "name": "Arc PQ Signer",
   "short_name": "Arc PQ",
   "version": "0.1.0",
-  "description": "Experimental post-quantum (SLH-DSA-SHA2-128s / FIPS 205) signing companion for the Arc ecosystem — Developed by AchSwap Research.",
+  "description": "Experimental post-quantum (SLH-DSA-SHA2-128s / FIPS 205) signing companion for the Arc ecosystem — Developed by AchSwap.",
   "permissions": [
     "storage",
     "alarms",
@@ -21,7 +21,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Arc PQ Signer (Experimental · AchSwap Research)",
+    "default_title": "Arc PQ Signer (Experimental · AchSwap)",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

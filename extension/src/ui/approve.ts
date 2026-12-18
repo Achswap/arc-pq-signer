@@ -142,7 +142,7 @@ function render() {
         "div",
         {},
         el("div", { class: "brand-title" }, "Arc PQ Signer · Approval"),
-        el("div", { class: "brand-sub" }, "Trusted Extension Context · AchSwap Research"),
+        el("div", { class: "brand-sub" }, "Trusted Extension Context · AchSwap"),
       ),
       el("span", { class: "pill pill-warn" }, "FIPS 205"),
     ),

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Experimental TypeScript SDK for discovering Arc PQ Signer providers, computing canonical ArcPQDigestV1 digests, and verifying SLH-DSA-SHA2-128s signatures via Arc Mainnet's precompile.",
   "license": "MIT",
-  "author": "AchSwap Research",
+  "author": "AchSwap",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

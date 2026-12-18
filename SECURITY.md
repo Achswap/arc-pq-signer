@@ -1,7 +1,7 @@
 # Security Policy — Arc PQ Signer
 
 > **Experimental Developer Companion — Non-Custodial by Design**  
-> **Arc PQ Signer** is an experimental post-quantum (`SLH-DSA-SHA2-128s` / NIST FIPS 205) signing companion developed by **AchSwap Research** under the MIT License. It is intended for research, protocol integration testing, and opt-in application-layer post-quantum authorization — **not** as a standalone replacement for hardware security modules or audited production custody.
+> **Arc PQ Signer** is an experimental post-quantum (`SLH-DSA-SHA2-128s` / NIST FIPS 205) signing companion developed by **AchSwap** under the MIT License. It is intended for research, protocol integration testing, and opt-in application-layer post-quantum authorization — **not** as a standalone replacement for hardware security modules or audited production custody.
 
 ---
 

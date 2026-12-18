@@ -1,6 +1,6 @@
 # Arc PQ Signer
 
-**Developed by AchSwap Research**
+**Developed by AchSwap**
 
 *An open-source post-quantum (`SLH-DSA-SHA2-128s` / NIST FIPS 205) signing companion, experimental provider specification, TypeScript SDK, Solidity verifier, and cross-language test vector suite for the Arc ecosystem.*
 
@@ -18,6 +18,9 @@ Empirically verified via read-only `eth_call` / `eth_estimateGas` against live *
 - **Selector:** `0xbf4db8ba`
 - **Algorithm & Framing:** Pure NIST FIPS 205 `SLH-DSA-SHA2-128s`, empty context (`ctx = ""`), `pk = 32 B`, `sk = 64 B`, `sig = 7,856 B`
 - **Direct Verification Cost (32 B digest, 8,132 B calldata):** `382,528` gas (`~$0.00765` USDC at 20 gwei floor / `~$0.00956` USDC at 25 gwei)
+- **Live On-Chain Sandbox (`AchPQKeyRegistry`, immutable / zero custody, Sourcify `exact_match`):** [`0xd3603c7C55352bc18081AEeD5bDA11E5b869b5cf`](https://arc.etherscan.io/address/0xd3603c7C55352bc18081AEeD5bDA11E5b869b5cf) (block `#36962791`)
+  - Verified PoP enrollment (`490,818` gas, `$0.0147` USDC): [`0x71a0a206…dfd5cc`](https://arc.etherscan.io/tx/0x71a0a2060c45927322642ed52d72ac0e10a64b0f6da844f210f4430636dfd5cc)
+  - Verified on-chain attestation (`455,918` gas, `$0.0137` USDC): [`0xa0ec8d5f…2b364c`](https://arc.etherscan.io/tx/0xa0ec8d5f9c7f0d9c5f76affe3e93263b31e7872996d701f66b3fbc4be42b364c)
 
 ---
 

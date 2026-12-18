@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Arc PQ Signer — Developed by AchSwap Research. An open-source post-quantum (SLH-DSA-SHA2-128s / FIPS 205) signing companion, provider specification, SDK, and test vector suite for the Arc ecosystem.",
+  "description": "Arc PQ Signer — Developed by AchSwap. An open-source post-quantum (SLH-DSA-SHA2-128s / FIPS 205) signing companion, provider specification, SDK, and test vector suite for the Arc ecosystem.",
   "license": "MIT",
-  "author": "AchSwap Research",
+  "author": "AchSwap",
   "repository": {
     "type": "git",
     "url": "https://github.com/Achswap/arc-pq-signer.git"

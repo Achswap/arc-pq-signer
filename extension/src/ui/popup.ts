@@ -120,7 +120,7 @@ function buildHeader(): HTMLElement {
       "div",
       {},
       el("div", { class: "brand-title" }, "Arc PQ Signer"),
-      el("div", { class: "brand-sub" }, "Developed by AchSwap Research"),
+      el("div", { class: "brand-sub" }, "Developed by AchSwap"),
       el(
         "div",
         { class: "pills" },
