@@ -18,9 +18,13 @@ Empirically verified via read-only `eth_call` / `eth_estimateGas` against live *
 - **Selector:** `0xbf4db8ba`
 - **Algorithm & Framing:** Pure NIST FIPS 205 `SLH-DSA-SHA2-128s`, empty context (`ctx = ""`), `pk = 32 B`, `sk = 64 B`, `sig = 7,856 B`
 - **Direct Verification Cost (32 B digest, 8,132 B calldata):** `382,528` gas (`~$0.00765` USDC at 20 gwei floor / `~$0.00956` USDC at 25 gwei)
-- **Live On-Chain Sandbox (`AchPQKeyRegistry`, immutable / zero custody, Sourcify `exact_match`):** [`0xd3603c7C55352bc18081AEeD5bDA11E5b869b5cf`](https://arc.etherscan.io/address/0xd3603c7C55352bc18081AEeD5bDA11E5b869b5cf) (block `#36962791`)
-  - Verified PoP enrollment (`490,818` gas, `$0.0147` USDC): [`0x71a0a206…dfd5cc`](https://arc.etherscan.io/tx/0x71a0a2060c45927322642ed52d72ac0e10a64b0f6da844f210f4430636dfd5cc)
-  - Verified on-chain attestation (`455,918` gas, `$0.0137` USDC): [`0xa0ec8d5f…2b364c`](https://arc.etherscan.io/tx/0xa0ec8d5f9c7f0d9c5f76affe3e93263b31e7872996d701f66b3fbc4be42b364c)
+
+## Two Distinct Registries (Do Not Confuse Them)
+
+| Contract | Owner / Source | Address (Arc Mainnet `5042`) | Purpose |
+|---|---|---|---|
+| **Circle Official `PQRegistry`** | Circle ([`circlefin/evm-key-registry-contracts`](https://github.com/circlefin/evm-key-registry-contracts), immutable, cross-chain `CREATE2`) | [`0x878231F41DA08c3F5dE43a3dD552634262De2BD8`](https://arc.etherscan.io/address/0x878231F41DA08c3F5dE43a3dD552634262De2BD8) *(+ Arc `PQSignatureLog` `0xE87B…CF07`)* | **Official cross-chain recovery registry.** Anchors an account's raw 32-byte `SLH-DSA-SHA2-128s` public key (`scheme = 0x0000…0200…00010001`) via `register(scheme, payload)` without on-chain PQ verification. Supported directly by `@achswap/arc-pq-sdk`, extension popup, and demo dApp. |
+| **AchSwap `AchPQKeyRegistry`** | AchSwap (MIT, immutable, zero custody, Sourcify `exact_match`) | [`0xd3603c7C55352bc18081AEeD5bDA11E5b869b5cf`](https://arc.etherscan.io/address/0xd3603c7C55352bc18081AEeD5bDA11E5b869b5cf) (block `#36962791`) | **Separate Arc-native precompile verification sandbox.** Calls Arc's `0x1800…0004` precompile on-chain to verify 7,856-byte FIPS 205 Proof-of-Possession (`registerKey`, [`0x71a0a206…dfd5cc`](https://arc.etherscan.io/tx/0x71a0a2060c45927322642ed52d72ac0e10a64b0f6da844f210f4430636dfd5cc)) and on-chain attestations (`attest`, [`0xa0ec8d5f…2b364c`](https://arc.etherscan.io/tx/0xa0ec8d5f9c7f0d9c5f76affe3e93263b31e7872996d701f66b3fbc4be42b364c)). |
 
 ---
 

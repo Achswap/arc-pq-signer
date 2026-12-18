@@ -1053,3 +1053,30 @@ test("G1 & G2 Static Bundle Audit: strict MV3 manifest, zero innerHTML, zero EIP
   const contentSrc = fs.readFileSync(path.join(EXT_DIST, "content.js"), "utf8");
   assert.ok(!contentSrc.includes("chrome.storage"), "content.js must never access chrome.storage");
 });
+
+test("Circle Official PQRegistry SDK encoders match register(bytes32,bytes) ABI byte-for-byte", () => {
+  assert.equal(sdkMod.CIRCLE_PQ_REGISTRY_MAINNET, "0x878231F41DA08c3F5dE43a3dD552634262De2BD8");
+  assert.equal(sdkMod.CIRCLE_PQ_SIGNATURE_LOG_ARC_MAINNET, "0xE87B0bd9e1e8a2Bee9dF891DbE562d132803CF07");
+  assert.equal(
+    sdkMod.CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S,
+    "0x0000000000000000000000000000000000000000020000000000000000010001",
+  );
+
+  const pk = "0x468f5641ef7d64c6d895fc56c9693c6701b6b7201b175c932715deb031fb20bf";
+  const tx = sdkMod.buildCirclePQRegistryRegisterTx(pk);
+  assert.equal(tx.to, "0x878231F41DA08c3F5dE43a3dD552634262De2BD8");
+  assert.equal(tx.value, "0x0");
+  assert.equal(
+    tx.data,
+    "0x2a28e5a3" +
+      "0000000000000000000000000000000000000000020000000000000000010001" +
+      "0000000000000000000000000000000000000000000000000000000000000040" +
+      "0000000000000000000000000000000000000000000000000000000000000020" +
+      "468f5641ef7d64c6d895fc56c9693c6701b6b7201b175c932715deb031fb20bf",
+  );
+  assert.equal(sdkMod.encodeCirclePQRegistryRevokeCalldata(), "0xb6549f75");
+
+  // Reject all-zero or wrong-length public keys
+  assert.throws(() => sdkMod.encodeCirclePQRegistryRegisterCalldata("0x" + "00".repeat(32)));
+  assert.throws(() => sdkMod.encodeCirclePQRegistryRegisterCalldata("0x1234"));
+});

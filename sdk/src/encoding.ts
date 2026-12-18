@@ -1,5 +1,9 @@
 import {
   ARC_PQ_VERIFY_SELECTOR,
+  CIRCLE_PQ_REGISTER_SELECTOR,
+  CIRCLE_PQ_REGISTRY_MAINNET,
+  CIRCLE_PQ_REVOKE_SELECTOR,
+  CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S,
   SLH_DSA_PUBLIC_KEY_BYTES,
   SLH_DSA_SIGNATURE_BYTES,
 } from "./constants.js";
@@ -111,4 +115,66 @@ export function parseVerifyBoolReturn(hex: string): boolean | null {
   if (bytes[31] === 1) return true;
   if (bytes[31] === 0) return false;
   return null;
+}
+
+/**
+ * Encodes `PQRegistry.register(bytes32 scheme, bytes payload)` calldata for Circle's
+ * official immutable PQRegistry (`0x878231F41DA08c3F5dE43a3dD552634262De2BD8`).
+ *
+ * Per Circle's `docs/SCHEMES.md`, predefined `SLH-DSA-SHA2-128s` (`0x0000...0200...00010001`)
+ * MUST carry the raw 32-byte public key (`PK.seed || PK.root`) with no envelope wrapper.
+ */
+export function encodeCirclePQRegistryRegisterCalldata(
+  publicKey: Uint8Array | HexString,
+  scheme: HexString = CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S,
+): HexString {
+  const pk = typeof publicKey === "string" ? hexToBytes(publicKey, "publicKey") : publicKey;
+  if (pk.length !== SLH_DSA_PUBLIC_KEY_BYTES) {
+    throw new Error(`Invalid SLH-DSA-SHA2-128s publicKey length: expected ${SLH_DSA_PUBLIC_KEY_BYTES}, got ${pk.length}`);
+  }
+  if (pk.every((b) => b === 0)) {
+    throw new Error("Refusing to encode all-zero publicKey for Circle PQRegistry");
+  }
+  const schemeBytes = hexToBytes(scheme, "scheme");
+  if (schemeBytes.length !== 32) {
+    throw new Error(`Invalid Circle PQRegistry scheme length: expected 32 bytes, got ${schemeBytes.length}`);
+  }
+
+  const selector = hexToBytes(CIRCLE_PQ_REGISTER_SELECTOR, "selector");
+  return bytesToHex(
+    concatBytes(
+      selector,
+      schemeBytes,
+      uint256Word(64n), // dynamic bytes payload offset
+      uint256Word(BigInt(pk.length)),
+      padRight32(pk),
+    ),
+  );
+}
+
+/** Encodes `PQRegistry.revoke()` calldata (`0xb6549f75`). */
+export function encodeCirclePQRegistryRevokeCalldata(): HexString {
+  return CIRCLE_PQ_REVOKE_SELECTOR;
+}
+
+/** Builds a ready-to-send EVM transaction targeting Circle's official `PQRegistry`. */
+export function buildCirclePQRegistryRegisterTx(
+  publicKey: HexString,
+  options: { registry?: HexString; scheme?: HexString } = {},
+): {
+  readonly to: HexString;
+  readonly data: HexString;
+  readonly value: "0x0";
+  readonly scheme: HexString;
+  readonly publicKey: HexString;
+} {
+  const scheme = options.scheme ?? CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S;
+  const data = encodeCirclePQRegistryRegisterCalldata(publicKey, scheme);
+  return {
+    to: options.registry ?? CIRCLE_PQ_REGISTRY_MAINNET,
+    data,
+    value: "0x0",
+    scheme,
+    publicKey: publicKey.toLowerCase() as HexString,
+  };
 }

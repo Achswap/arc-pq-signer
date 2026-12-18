@@ -9,8 +9,11 @@ import {
   ARC_MAINNET_CHAIN_ID,
   ARC_PQ_PRECOMPILE_ADDRESS,
   ARC_PQ_VERIFY_SELECTOR,
+  CIRCLE_PQ_REGISTRY_MAINNET,
+  CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S,
   bytesToHex,
   computeArcPQDigestV1,
+  encodeCirclePQRegistryRegisterCalldata,
   type ArcPQAccount,
   type HexString,
 } from "../../../sdk/src/index.js";
@@ -277,6 +280,19 @@ function buildKeysTab(): HTMLElement {
     copyBtn.addEventListener("click", () => void copyText(acct.publicKey, "32-byte public key"));
     actions.appendChild(copyBtn);
 
+    if (!acct.isDevTestKey) {
+      const regCalldataBtn = el("button", { class: "btn btn-sm", type: "button" }, "Copy Circle PQRegistry Tx");
+      regCalldataBtn.addEventListener("click", () => {
+        try {
+          const calldata = encodeCirclePQRegistryRegisterCalldata(acct.publicKey);
+          void copyText(calldata, `PQRegistry.register() calldata for ${CIRCLE_PQ_REGISTRY_MAINNET}`);
+        } catch (e) {
+          setStatus(e instanceof Error ? e.message : "Failed to encode calldata", "error");
+        }
+      });
+      actions.appendChild(regCalldataBtn);
+    }
+
     if (!isActive) {
       const useBtn = el("button", { class: "btn btn-sm", type: "button" }, "Set Active");
       useBtn.addEventListener("click", async () => {
@@ -320,6 +336,21 @@ function buildKeysTab(): HTMLElement {
   listCard.appendChild(el("label", { class: "field" }, "Add Random Key", newLabel));
   listCard.appendChild(genBtn);
   wrap.appendChild(listCard);
+
+  wrap.appendChild(
+    el(
+      "div",
+      { class: "card" },
+      el("div", { class: "section-title" }, "Arc Official PQ Registry (Circle)"),
+      el(
+        "div",
+        { class: "muted" },
+        "Anchor your raw 32-byte SLH-DSA-SHA2-128s public key in Circle's immutable cross-chain PQRegistry (supported on Arc Mainnet, Base, and Ethereum). Send the copied calldata from your EVM wallet to:",
+      ),
+      el("div", { class: "mono" }, `Registry: ${CIRCLE_PQ_REGISTRY_MAINNET}`),
+      el("div", { class: "mono" }, `Scheme:   ${CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S}`),
+    ),
+  );
 
   if (state?.settings.developerMode) {
     const seedInput = el("input", {

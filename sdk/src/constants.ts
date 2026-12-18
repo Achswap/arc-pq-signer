@@ -9,6 +9,27 @@ export const ARC_PQ_VERIFY_SIGNATURE =
 
 export const ARC_PQ_VERIFY_SELECTOR = "0xbf4db8ba" as const;
 
+/**
+ * Circle's official immutable onchain PQRegistry (CREATE2 address identical across
+ * supported EVM mainnets including Arc 5042 & Base 8453) and Arc-only PQSignatureLog.
+ * Source: https://github.com/circlefin/evm-key-registry-contracts
+ */
+export const CIRCLE_PQ_REGISTRY_MAINNET =
+  "0x878231F41DA08c3F5dE43a3dD552634262De2BD8" as const;
+export const CIRCLE_PQ_REGISTRY_TESTNET =
+  "0x316987154ce657B7Fb0BA56F67Fb784966774A5e" as const;
+export const CIRCLE_PQ_SIGNATURE_LOG_ARC_MAINNET =
+  "0xE87B0bd9e1e8a2Bee9dF891DbE562d132803CF07" as const;
+/** Predefined Circle PQRegistry `bytes32` scheme code for pure FIPS 205 SLH-DSA-SHA2-128s. */
+export const CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S =
+  "0x0000000000000000000000000000000000000000020000000000000000010001" as const;
+export const CIRCLE_PQ_REGISTER_SELECTOR = "0x2a28e5a3" as const;
+export const CIRCLE_PQ_REVOKE_SELECTOR = "0xb6549f75" as const;
+
+/** AchSwap's separate Arc-native precompile verification sandbox (distinct from Circle's PQRegistry). */
+export const ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET =
+  "0xd3603c7C55352bc18081AEeD5bDA11E5b869b5cf" as const;
+
 export const ARC_PQ_ALGORITHM_ID = "SLH-DSA-SHA2-128s" as const;
 export const ARC_PQ_FRAMING = "fips205-pure-empty-context" as const;
 export const ARC_PQ_SPEC_VERSION = "0.1.0" as const;
