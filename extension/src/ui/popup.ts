@@ -33,7 +33,7 @@ import {
   type CirclePQRegistryStatus,
   type HexString,
 } from "../../../sdk/src/index.js";
-import { createBrandEmblem, createIcon } from "./icons.js";
+import { createAchSwapMark, createBrandEmblem, createIcon } from "./icons.js";
 
 interface UiPrefs {
   registryTarget: ArcPQRegistryTarget;
@@ -827,7 +827,7 @@ function buildRegisterTab(): HTMLElement {
       type: "button",
       disabled: Boolean(busyText),
     },
-    el("div", { class: "reg-option-title" }, "AchSwap", registryTarget === "achswap" ? el("span", { class: "dot" }) : null),
+    el("div", { class: "reg-option-title" }, createAchSwapMark(12), "AchSwap", registryTarget === "achswap" ? el("span", { class: "dot" }) : null),
     el("div", { class: "reg-option-sub" }, "0xd360…b5cf · 0x1800…04"),
   );
   achOpt.addEventListener("click", () => {

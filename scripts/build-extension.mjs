@@ -39,9 +39,34 @@ function pngChunk(type, data) {
   return Buffer.concat([len, typeBytes, data, crcBuf]);
 }
 
+// Official AchSwap orbital-A symbol polygon (viewBox 0 0 1203 940)
+const ACHSWAP_SYMBOL_PTS = [
+  [59, 702], [58, 768], [79, 816], [118, 851], [189, 877], [322, 881], [471, 851],
+  [630, 792], [776, 716], [873, 883], [1061, 883], [911, 622], [1034, 507], [1109, 404],
+  [1146, 303], [1147, 265], [1137, 225], [1118, 195], [1081, 165], [986, 137], [850, 141],
+  [692, 180], [704, 200], [794, 177], [875, 167], [939, 169], [985, 180], [1019, 199],
+  [1042, 229], [1048, 271], [1038, 311], [986, 394], [890, 487], [786, 561], [645, 637],
+  [508, 690], [379, 720], [273, 724], [200, 704], [169, 677], [155, 639], [161, 592],
+  [182, 547], [229, 484], [279, 434], [424, 327], [225, 680], [281, 692], [410, 682],
+  [583, 383], [695, 575], [833, 490], [584, 56], [450, 288], [314, 379], [198, 480],
+  [107, 592], [78, 645],
+];
+
+function pointInPolygon(px, py, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i][0], yi = pts[i][1];
+    const xj = pts[j][0], yj = pts[j][1];
+    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
 /**
- * Generates a deterministic 4x-supersampled anti-aliased RGBA PNG icon
- * (obsidian squircle + specular rim + cobalt-to-cyan quantum orbital arc + lattice diamond core).
+ * Generates a deterministic 4x-supersampled anti-aliased RGBA PNG icon:
+ * white AchSwap orbital-A symbol on a #003579 rounded app icon field (exact 1203:940 aspect).
  * Zero external image tools -> 100% byte-for-byte reproducible across OSes.
  */
 function generateDeterministicIconPng(size) {
@@ -50,9 +75,9 @@ function generateDeterministicIconPng(size) {
   const invSs = 1 / ss;
   const invSamples = 1 / (ss * ss);
 
-  // Normalized coordinates in [-1, 1]
-  const halfBox = 0.88;
-  const cornerR = 0.34;
+  // Rounded app icon squircle in normalized [-1, 1]
+  const halfBox = 0.96;
+  const cornerR = 0.42;
   const innerHalf = halfBox - cornerR;
 
   function sdRoundedBox(x, y) {
@@ -61,35 +86,11 @@ function generateDeterministicIconPng(size) {
     return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - cornerR;
   }
 
-  function clamp01(v) {
-    return v < 0 ? 0 : v > 1 ? 1 : v;
-  }
-
-  function lerp(a, b, t) {
-    return a + (b - a) * t;
-  }
-
-  // Open orbital arc from startAngle (+0.32 rad) clockwise around to endAngle (-0.64 rad),
-  // leaving a crisp ~55-degree gap on the right. True Euclidean SDF gives rounded caps + seamless glow!
-  const ringMid = 0.52;
-  const ringHalfThick = 0.086;
-  const startAngle = 0.32;
-  const endAngle = -0.64;
-  const capAX = Math.cos(startAngle) * ringMid;
-  const capAY = Math.sin(startAngle) * ringMid;
-  const nodeX = Math.cos(endAngle) * ringMid;
-  const nodeY = Math.sin(endAngle) * ringMid;
-
-  function sdOpenArc(x, y) {
-    const ang = Math.atan2(y, x); // [-pi, pi]
-    const inGap = ang > endAngle && ang < startAngle;
-    if (!inGap) {
-      return Math.abs(Math.hypot(x, y) - ringMid) - ringHalfThick;
-    }
-    const dCapA = Math.hypot(x - capAX, y - capAY) - ringHalfThick;
-    const dCapB = Math.hypot(x - nodeX, y - nodeY) - ringHalfThick;
-    return Math.min(dCapA, dCapB);
-  }
+  // Fit 1203x940 symbol centered with generous margin inside the icon
+  const symbolSpan = 0.78; // occupies 78% of icon width
+  const scale = (symbolSpan * 2) / 1203;
+  const cxSvg = 1203 / 2;
+  const cySvg = 940 / 2;
 
   for (let y = 0; y < size; y++) {
     const rowOff = y * (size * 4 + 1);
@@ -107,76 +108,21 @@ function generateDeterministicIconPng(size) {
           const sdBox = sdRoundedBox(nx, ny);
           if (sdBox > 0) continue;
 
-          // Base obsidian gradient + top cobalt bloom
-          const gy = clamp01((ny + 1) * 0.5);
-          let r = lerp(15, 6, gy);
-          let g = lerp(23, 10, gy);
-          let b = lerp(42, 20, gy);
+          // Map normalized [-1,1] back to SVG viewBox (1203x940) preserving exact aspect ratio
+          const ux = nx / scale + cxSvg;
+          const uy = ny / scale + cySvg;
 
-          const bloomDist = Math.hypot(nx, ny + 0.28);
-          const bloom = Math.exp(-bloomDist * bloomDist * 2.6) * 0.42;
-          r += 37 * bloom;
-          g += 99 * bloom;
-          b += 235 * bloom;
-
-          // Specular inner rim along squircle border
-          const rimWidth = 0.055;
-          if (sdBox > -rimWidth) {
-            const rimT = clamp01(1 + sdBox / rimWidth);
-            const topLight = lerp(0.36, 0.12, gy) * rimT;
-            r = lerp(r, 147, topLight);
-            g = lerp(g, 197, topLight);
-            b = lerp(b, 253, topLight);
+          if (ux >= 50 && ux <= 1155 && uy >= 50 && uy <= 890 && pointInPolygon(ux, uy, ACHSWAP_SYMBOL_PTS)) {
+            // Pure white symbol (#FFFFFF)
+            accR += 255;
+            accG += 255;
+            accB += 255;
+          } else {
+            // Canonical AchSwap Blue (#003579)
+            accR += 0;
+            accG += 53;
+            accB += 121;
           }
-
-          // Smooth Euclidean SDF orbital arc + rounded end-caps + continuous glow
-          const sdArc = sdOpenArc(nx, ny);
-          if (sdArc > 0 && sdArc < 0.22) {
-            const glow = Math.exp(-sdArc * sdArc * 60) * 0.34;
-            r += 56 * glow;
-            g += 155 * glow;
-            b += 248 * glow;
-          }
-
-          if (sdArc <= 0) {
-            const gradT = clamp01((nx - ny + 1.4) / 2.8);
-            r = lerp(37, 56, gradT);
-            g = lerp(99, 189, gradT);
-            b = lerp(235, 248, gradT);
-            // Crisp specular ridge along arc centerline
-            const centerBoost = clamp01(-sdArc / ringHalfThick) * 0.34;
-            r = lerp(r, 224, centerBoost);
-            g = lerp(g, 242, centerBoost);
-            b = lerp(b, 254, centerBoost);
-          }
-
-          // Bright orbital terminal node at top-right arc tip
-          const dNode = Math.hypot(nx - nodeX, ny - nodeY);
-          if (dNode <= 0.12) {
-            const tNode = clamp01(1 - dNode / 0.12);
-            r = lerp(56, 232, tNode);
-            g = lerp(189, 246, tNode);
-            b = lerp(248, 255, tNode);
-          }
-
-          // Center lattice diamond core (|x| + |y| <= 0.235)
-          const dDiamond = Math.abs(nx) + Math.abs(ny);
-          if (dDiamond < 0.38) {
-            const cGlow = Math.exp(-dDiamond * dDiamond * 22) * 0.4;
-            r += 96 * cGlow;
-            g += 185 * cGlow;
-            b += 250 * cGlow;
-          }
-          if (dDiamond <= 0.235) {
-            const dt = clamp01(1 - dDiamond / 0.235);
-            r = lerp(96, 236, dt);
-            g = lerp(175, 248, dt);
-            b = lerp(250, 255, dt);
-          }
-
-          accR += clamp01(r / 255) * 255;
-          accG += clamp01(g / 255) * 255;
-          accB += clamp01(b / 255) * 255;
           accA += 255;
         }
       }
@@ -186,7 +132,6 @@ function generateDeterministicIconPng(size) {
         raw[px] = 0; raw[px + 1] = 0; raw[px + 2] = 0; raw[px + 3] = 0;
       } else {
         const aNorm = accA * invSamples;
-        // Unpremultiply so edges blend cleanly without dark halos
         const invAlpha = 255 / accA;
         raw[px] = Math.round(accR * invAlpha);
         raw[px + 1] = Math.round(accG * invAlpha);

@@ -5,6 +5,10 @@
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+/** Official AchSwap orbital-A symbol path (viewBox 0 0 1203 940, aspect 1203:940). */
+const ACHSWAP_SYMBOL_PATH =
+  "M 59.00 702.00 L 58.00 768.00 L 79.00 816.00 L 118.00 851.00 L 189.00 877.00 L 322.00 881.00 L 471.00 851.00 L 630.00 792.00 L 776.00 716.00 L 873.00 883.00 L 1061.00 883.00 L 911.00 622.00 L 1034.00 507.00 L 1109.00 404.00 L 1146.00 303.00 L 1147.00 265.00 L 1137.00 225.00 L 1118.00 195.00 L 1081.00 165.00 L 986.00 137.00 L 850.00 141.00 L 692.00 180.00 L 704.00 200.00 L 794.00 177.00 L 875.00 167.00 L 939.00 169.00 L 985.00 180.00 L 1019.00 199.00 L 1042.00 229.00 L 1048.00 271.00 L 1038.00 311.00 L 986.00 394.00 L 890.00 487.00 L 786.00 561.00 L 645.00 637.00 L 508.00 690.00 L 379.00 720.00 L 273.00 724.00 L 200.00 704.00 L 169.00 677.00 L 155.00 639.00 L 161.00 592.00 L 182.00 547.00 L 229.00 484.00 L 279.00 434.00 L 424.00 327.00 L 225.00 680.00 L 281.00 692.00 L 410.00 682.00 L 583.00 383.00 L 695.00 575.00 L 833.00 490.00 L 584.00 56.00 L 450.00 288.00 L 314.00 379.00 L 198.00 480.00 L 107.00 592.00 L 78.00 645.00 Z";
+
 function svgEl(
   tag: string,
   attrs: Record<string, string>,
@@ -18,63 +22,55 @@ function svgEl(
   return node;
 }
 
-/** Brand emblem matching the 4x supersampled extension icon (open quantum arc + lattice diamond). */
-export function createBrandEmblem(size = 32): SVGElement {
-  const gradId = `arc-pq-grad-${size}`;
-  const defs = svgEl(
-    "defs",
-    {},
-    svgEl(
-      "linearGradient",
-      { id: gradId, x1: "0%", y1: "0%", x2: "100%", y2: "100%" },
-      svgEl("stop", { offset: "0%", "stop-color": "#60a5fa" }),
-      svgEl("stop", { offset: "55%", "stop-color": "#38bdf8" }),
-      svgEl("stop", { offset: "100%", "stop-color": "#2563eb" }),
-    ),
-  );
+/** AchSwap rounded app emblem (#FFFFFF symbol on #003579 field, faithful 1203:940 proportion). */
+export function createBrandEmblem(size = 34): SVGElement {
+  // Fit 1203x940 centered inside a 100x100 square with generous breathing room (width 74 -> height 57.82)
+  const scale = 74 / 1203;
+  const tx = (100 - 1203 * scale) / 2;
+  const ty = (100 - 940 * scale) / 2;
 
   return svgEl(
     "svg",
     {
       width: String(size),
       height: String(size),
-      viewBox: "0 0 32 32",
+      viewBox: "0 0 100 100",
       fill: "none",
       class: "brand-emblem",
       "aria-hidden": "true",
     },
-    defs,
     svgEl("rect", {
-      x: "1",
-      y: "1",
-      width: "30",
-      height: "30",
-      rx: "9",
-      fill: "#0b1222",
-      stroke: "rgba(147,197,253,0.28)",
-      "stroke-width": "1",
+      x: "1.5",
+      y: "1.5",
+      width: "97",
+      height: "97",
+      rx: "24",
+      fill: "#003579",
+      stroke: "rgba(128, 172, 229, 0.34)",
+      "stroke-width": "2.5",
     }),
-    // Open orbital arc (~285 deg)
-    svgEl("path", {
-      d: "M 23.6 18.8 A 8.4 8.4 0 1 1 22.8 10.6",
-      stroke: `url(#${gradId})`,
-      "stroke-width": "2.4",
-      "stroke-linecap": "round",
-    }),
-    // Orbital terminal node
-    svgEl("circle", {
-      cx: "23.2",
-      cy: "10.3",
-      r: "2.1",
-      fill: "#7dd3fc",
-    }),
-    // Center post-quantum lattice diamond
-    svgEl("path", {
-      d: "M 16 11.4 L 20.6 16 L 16 20.6 L 11.4 16 Z",
-      fill: "#93c5fd",
-      stroke: "#e0f2fe",
-      "stroke-width": "0.75",
-    }),
+    svgEl(
+      "g",
+      { transform: `translate(${tx.toFixed(2)} ${ty.toFixed(2)}) scale(${scale.toFixed(6)})` },
+      svgEl("path", { d: ACHSWAP_SYMBOL_PATH, fill: "#FFFFFF" }),
+    ),
+  );
+}
+
+/** Compact AchSwap inline mark (white symbol, exact 1203:940 aspect ratio). */
+export function createAchSwapMark(height = 13): SVGElement {
+  const width = Math.round((height * 1203) / 940);
+  return svgEl(
+    "svg",
+    {
+      width: String(width),
+      height: String(height),
+      viewBox: "0 0 1203 940",
+      fill: "none",
+      class: "ui-icon",
+      "aria-hidden": "true",
+    },
+    svgEl("path", { d: ACHSWAP_SYMBOL_PATH, fill: "currentColor" }),
   );
 }
 
