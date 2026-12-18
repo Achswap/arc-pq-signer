@@ -403,9 +403,33 @@ function getVisibleAccounts(vault: VaultPlaintext): ArcPQAccount[] {
 
 function isTrustedUiSender(sender: chrome.runtime.MessageSender): boolean {
   if (sender.id !== chrome.runtime.id) return false;
-  if (sender.tab !== undefined) return false;
+  if (sender.frameId !== undefined && sender.frameId !== 0) return false;
+  if (typeof sender.url !== "string" || sender.url.length === 0) return false;
+
   const extPrefix = chrome.runtime.getURL("");
-  return typeof sender.url === "string" && sender.url.startsWith(extPrefix);
+  if (!extPrefix.endsWith("/") || !sender.url.startsWith(extPrefix)) return false;
+
+  const extOrigin = extPrefix.slice(0, -1);
+  if (sender.origin && sender.origin !== extOrigin) return false;
+
+  // Extension action popups have sender.tab === undefined (`popup.html`).
+  // Approval popup windows created via chrome.windows.create({ type: "popup" })
+  // carry a top-level extension tab (`approve.html?requestId=...`).
+  // Web content scripts NEVER have a chrome-extension://<our-id>/ sender.url.
+  const relPath = sender.url.slice(extPrefix.length).split(/[?#]/, 1)[0];
+  if (relPath === "popup.html") {
+    return sender.tab === undefined;
+  }
+  if (relPath === "approve.html") {
+    if (sender.tab !== undefined) {
+      const approvePrefix = chrome.runtime.getURL("approve.html");
+      if (typeof sender.tab.url === "string" && !sender.tab.url.startsWith(approvePrefix)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 async function buildUiState() {

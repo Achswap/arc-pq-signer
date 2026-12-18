@@ -204,14 +204,23 @@ async function bootMockBackground(opts = {}) {
       }
     });
 
-  const uiSender = { id: extId, url: `${extBase}approve.html` };
+  const uiSender = {
+    id: extId,
+    url: `${extBase}approve.html`,
+    origin: `chrome-extension://${extId}`,
+    frameId: 0,
+    tab: { id: 9001, url: `${extBase}approve.html` },
+  };
   const sendUi = (action, extra = {}) =>
     sendMessage({ type: "ARC_PQ_UI_CMD", action, ...extra }, uiSender);
+  const sendUiWithSender = (action, extra, customSender) =>
+    sendMessage({ type: "ARC_PQ_UI_CMD", action, ...extra }, customSender);
   const sendPageRpc = (requestId, method, params, sender) =>
     sendMessage({ type: "ARC_PQ_PAGE_RPC", requestId, method, params }, sender);
 
   return {
     extId,
+    extBase,
     localStore,
     sessionStore,
     listeners,
@@ -222,6 +231,7 @@ async function bootMockBackground(opts = {}) {
     setCryptoWorkerHook: (fn) => { cryptoWorkerHook = fn; },
     setWindowCreateHook: (fn) => { windowCreateHook = fn; },
     sendUi,
+    sendUiWithSender,
     sendPageRpc,
     fireAlarm: (name) => {
       for (const fn of listeners.onAlarm) fn({ name });
@@ -880,6 +890,35 @@ test("EXT-05: uninitialized connect rejected, popup open failure cleans registry
   const lockedConnectResp = await lockedConnectP;
   assert.equal(lockedConnectResp.ok, false);
   assert.equal(lockedConnectResp.error.code, sdkMod.ARC_PQ_ERROR_CODES.USER_REJECTED);
+
+  // 4. Trusted UI sender rules: approve.html popup window WITH sender.tab works; web/iframe/foreign senders rejected
+  const approvePopupSender = {
+    id: bg.extId,
+    url: `${bg.extBase}approve.html?requestId=abc`,
+    origin: `chrome-extension://${bg.extId}`,
+    frameId: 0,
+    tab: { id: 55, url: `${bg.extBase}approve.html?requestId=abc` },
+  };
+  assert.equal((await bg.sendUiWithSender("GET_STATE", {}, approvePopupSender)).ok, true);
+
+  const actionPopupSender = {
+    id: bg.extId,
+    url: `${bg.extBase}popup.html`,
+    origin: `chrome-extension://${bg.extId}`,
+  };
+  assert.equal((await bg.sendUiWithSender("GET_STATE", {}, actionPopupSender)).ok, true);
+
+  for (const hostileSender of [
+    { id: bg.extId, url: "https://evil.example/", origin: "https://evil.example", frameId: 0, tab: { id: 77, url: "https://evil.example/" } },
+    { id: bg.extId, url: `${bg.extBase}approve.html`, origin: `chrome-extension://${bg.extId}`, frameId: 1, tab: { id: 55, url: `${bg.extBase}approve.html` } },
+    { id: "foreign-extension-id", url: `${bg.extBase}approve.html`, frameId: 0 },
+    { id: bg.extId, url: `${bg.extBase}offscreen.html`, origin: `chrome-extension://${bg.extId}` },
+    { id: bg.extId, url: `${bg.extBase}popup.html`, origin: `chrome-extension://${bg.extId}`, tab: { id: 88, url: `${bg.extBase}popup.html` } },
+  ]) {
+    const denied = await bg.sendUiWithSender("GET_STATE", {}, hostileSender);
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error, "Untrusted sender rejected");
+  }
 });
 
 test("EXT-06: BigInt deadline comparison and uint256.max formatting avoid Date RangeError", () => {
