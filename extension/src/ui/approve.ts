@@ -7,10 +7,11 @@
  *   - Visually isolates any site-supplied humanSummary or decodedFields as UNTRUSTED SITE TEXT
  *   - Flags opaque/raw signing (`arc_pq_signRaw`) as OPAQUE / BLIND SIGNING + requires checkbox consent
  *   - Flags deterministic dev keys as DEV TEST KEY
- *   - Zero innerHTML usage (textContent / DOM builders only)
+ *   - Zero innerHTML usage (textContent / DOM builders + createElementNS SVG only)
  */
 
 import type { PendingRequestRecord } from "../core/request-registry.js";
+import { createBrandEmblem, createIcon } from "./icons.js";
 
 export const APPROVE_GUARD_MS = 400;
 export const MAX_SAFE_DATE_SECONDS = 8_640_000_000_000n;
@@ -109,7 +110,7 @@ function renderUntrustedBox(summary: string | null, decodedFields?: Readonly<Rec
     el(
       "div",
       { class: "row" },
-      el("span", { class: "section-title" }, "Site-Provided Display Text"),
+      el("span", { class: "section-title" }, createIcon("alert", 13), "Site-Provided Display Text"),
       el("span", { class: "pill pill-warn" }, "UNTRUSTED SITE TEXT"),
     ),
     el(
@@ -140,19 +141,29 @@ function render() {
       { class: "header" },
       el(
         "div",
-        {},
-        el("div", { class: "brand-title" }, "Arc PQ Signer · Approval"),
-        el("div", { class: "brand-sub" }, "Trusted Extension Context · AchSwap"),
+        { class: "brand-lockup" },
+        createBrandEmblem(34),
+        el(
+          "div",
+          { class: "brand-meta" },
+          el(
+            "div",
+            { class: "brand-title-row" },
+            el("span", { class: "brand-title" }, "Arc PQ Signer"),
+            el("span", { class: "pill pill-warn" }, "Approval"),
+          ),
+          el("div", { class: "brand-sub" }, "Trusted Extension Context · AchSwap"),
+        ),
       ),
-      el("span", { class: "pill pill-warn" }, "FIPS 205"),
+      el("span", { class: "pill pill-cyan" }, "FIPS 205"),
     ),
   );
 
   if (busyText) {
-    root.appendChild(el("div", { class: "status-banner" }, busyText));
+    root.appendChild(el("div", { class: "status-banner status-busy" }, createIcon("spark", 14), busyText));
   }
   if (errorText) {
-    root.appendChild(el("div", { class: "status-banner status-error" }, errorText));
+    root.appendChild(el("div", { class: "status-banner status-error" }, createIcon("alert", 14), errorText));
   }
 
   if (!pending) {
@@ -161,27 +172,31 @@ function render() {
         "div",
         { class: "card" },
         el("div", { class: "section-title" }, "Request Unavailable"),
-        el("div", { class: "muted" }, "This request expired, was already resolved, or was invalidated because the originating tab closed or navigated."),
+        el(
+          "div",
+          { class: "muted" },
+          "This request expired, was already resolved, or was invalidated because the originating tab closed or navigated.",
+        ),
       ),
     );
-    const closeBtn = el("button", { class: "btn", type: "button" }, "Close Window");
+    const closeBtn = el("button", { class: "btn btn-block", type: "button" }, "Close Window");
     closeBtn.addEventListener("click", () => window.close());
     root.appendChild(closeBtn);
     return;
   }
 
-  // Verified origin card
+  // Verified origin hero card
   root.appendChild(
     el(
       "div",
-      { class: "card" },
+      { class: "origin-hero" },
       el(
         "div",
         { class: "row" },
-        el("span", { class: "section-title" }, "Verified Request Origin"),
+        el("span", { class: "section-title" }, el("span", { class: "dot" }), "Verified Request Origin"),
         el("span", { class: "pill pill-ok" }, "Chrome MessageSender"),
       ),
-      el("div", { class: "mono" }, pending.origin),
+      el("div", { class: "origin-url" }, pending.origin),
       el("div", { class: "muted" }, `Tab #${pending.tabId} · Expires ${new Date(pending.expiresAt).toLocaleTimeString()}`),
     ),
   );
@@ -200,8 +215,8 @@ function render() {
     });
     const unlockForm = el(
       "form",
-      { class: "card" },
-      el("div", { class: "section-title" }, "Unlock Vault to Review & Approve"),
+      { class: "card card-hero" },
+      el("div", { class: "section-title" }, createIcon("lock", 13), "Unlock Vault to Review & Approve"),
       passInput,
       el(
         "div",
@@ -235,8 +250,8 @@ function render() {
     root.appendChild(
       el(
         "div",
-        { class: "card" },
-        el("div", { class: "section-title" }, "Connection Request"),
+        { class: "card card-hero" },
+        el("div", { class: "section-title" }, createIcon("shield", 13), "Connection Request"),
         el(
           "div",
           {},
@@ -255,8 +270,10 @@ function render() {
       el(
         "div",
         { class: "row" },
-        el("span", { class: "section-title" }, "Canonical Structured Signature (ArcPQDigestV1)"),
-        payload.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
+        el("span", { class: "section-title" }, createIcon("shield", 13), "Canonical Structured Signature"),
+        payload.isDevTestKey
+          ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY")
+          : el("span", { class: "pill pill-cyan" }, "ArcPQDigestV1"),
       ),
       kvRow("Extension-Computed Digest (32 B)", payload.computedDigestHex),
       kvRow("Chain ID", String(s.chainId) + (s.chainId === 5042 ? " (Arc Mainnet)" : " (NON-ARC CHAIN!)")),
@@ -279,7 +296,7 @@ function render() {
       el(
         "div",
         { class: "row" },
-        el("span", { class: "section-title" }, "Opaque Raw Message Request"),
+        el("span", { class: "section-title" }, createIcon("alert", 13), "Opaque Raw Message Request"),
         el("span", { class: "pill pill-danger" }, "OPAQUE / BLIND SIGNING"),
       ),
       el(
@@ -331,6 +348,7 @@ function render() {
   const approveBtn = el(
     "button",
     { class: "btn btn-primary", type: "button", disabled: approveDisabled },
+    createIcon("shield", 14),
     approveLabel,
   );
   approveBtn.addEventListener("click", async () => {

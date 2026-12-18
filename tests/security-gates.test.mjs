@@ -1079,4 +1079,125 @@ test("Circle Official PQRegistry SDK encoders match register(bytes32,bytes) ABI 
   // Reject all-zero or wrong-length public keys
   assert.throws(() => sdkMod.encodeCirclePQRegistryRegisterCalldata("0x" + "00".repeat(32)));
   assert.throws(() => sdkMod.encodeCirclePQRegistryRegisterCalldata("0x1234"));
+
+  // Circle read encoders & live Arc Mainnet getRegistration() struct decoder
+  const account = "0x5820cdcEE868F395eB26fA9b00123f4b7530DC11";
+  assert.equal(
+    sdkMod.encodeCirclePQRegistrationCountCalldata(account),
+    "0xec2e67c50000000000000000000000005820cdcee868f395eb26fa9b00123f4b7530dc11",
+  );
+  assert.equal(
+    sdkMod.encodeCirclePQGetRegistrationCalldata(account, 0n),
+    "0x209c79d50000000000000000000000005820cdcee868f395eb26fa9b00123f4b7530dc11" +
+      "0000000000000000000000000000000000000000000000000000000000000000",
+  );
+
+  // Real live Arc Mainnet PQRegistry.getRegistration(0x5820..., 0) response (288 bytes)
+  const liveCircleReturn =
+    "0x" +
+    "0000000000000000000000000000000000000000000000000000000000000020" +
+    "00000000000000000000000000000000000000000000000000000000023446ba" +
+    "000000000000000000000000000000000000000000000000000000006b24f1ff" +
+    "0000000000000000000000000000000000000000000000000000000000000000" +
+    "0000000000000000000000000000000000000000000000000000000000000001" +
+    "0000000000000000000000000000000000000000020000000000000000010001" +
+    "00000000000000000000000000000000000000000000000000000000000000c0" +
+    "0000000000000000000000000000000000000000000000000000000000000020" +
+    "468f5641ef7d64c6d895fc56c9693c6701b6b7201b175c932715deb031fb20bf";
+  const decoded = sdkMod.decodeCirclePQRegistrationReturn(liveCircleReturn, 0n);
+  assert.equal(decoded.blockNumber, 36980410n);
+  assert.equal(decoded.timestamp, 1797583359n);
+  assert.equal(decoded.isRevocation, false);
+  assert.equal(decoded.fromEOA, true);
+  assert.equal(decoded.scheme, sdkMod.CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S);
+  assert.equal(decoded.payload, pk);
+});
+
+test("AchSwap AchPQKeyRegistry SDK encoders, demo-dapp Keccak-256 parity, and background SIGN_REGISTRY_DIGEST gates", async () => {
+  const account = "0x5820cdcEE868F395eB26fA9b00123f4b7530DC11";
+  const pk = "0x468f5641ef7d64c6d895fc56c9693c6701b6b7201b175c932715deb031fb20bf";
+  const fakeSig = "0x" + "ab".repeat(7856);
+  const deadline = 1893456000n;
+
+  // registerKey(bytes,uint256,bytes): 4 + 96 (head) + 32 (pkLen) + 32 (pk) + 32 (sigLen) + 7872 (sigPad) = 8068 bytes
+  const regTx = sdkMod.buildAchSwapRegisterKeyTx(pk, deadline, fakeSig);
+  assert.equal(regTx.to, sdkMod.ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET);
+  assert.equal(regTx.value, "0x0");
+  assert.ok(regTx.data.startsWith("0x9c8bcd52"));
+  assert.equal((regTx.data.length - 2) / 2, 8068);
+  assert.equal(regTx.data.slice(10, 74), "0000000000000000000000000000000000000000000000000000000000000060");
+  assert.equal(regTx.data.slice(138, 202), "00000000000000000000000000000000000000000000000000000000000000a0");
+
+  // attest(address,bytes32,uint256,bytes): 4 + 128 (head) + 32 (sigLen) + 7872 (sigPad) = 8036 bytes
+  const userHash = sdkMod.keccak256Utf8("Post-quantum verified on Arc Mainnet");
+  const attTx = sdkMod.buildAchSwapAttestTx(account, userHash, deadline, fakeSig);
+  assert.equal(attTx.to, sdkMod.ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET);
+  assert.ok(attTx.data.startsWith("0x1e892bf3"));
+  assert.equal((attTx.data.length - 2) / 2, 8036);
+  assert.equal(attTx.data.slice(202, 266), "0000000000000000000000000000000000000000000000000000000000000080");
+
+  // Verify standalone demo-dapp pure-JS keccak256Bytes matches SDK (@noble/hashes) byte-for-byte
+  const demoMod = await import(`file:///${path.join(ROOT, "examples/demo-dapp/demo.js").replace(/\\/g, "/")}`);
+  const hexOf = (u8) => "0x" + Buffer.from(u8).toString("hex");
+  assert.equal(hexOf(demoMod.keccak256Bytes(new Uint8Array(0))), sdkMod.keccak256Utf8(""));
+  assert.equal(
+    hexOf(demoMod.keccak256Bytes(new TextEncoder().encode("Post-quantum verified on Arc Mainnet"))),
+    userHash,
+  );
+  const regPayloadBytes = sdkMod.concatBytes(sdkMod.addressWord(account), sdkMod.hexToBytes(pk));
+  assert.equal(
+    hexOf(demoMod.keccak256Bytes(regPayloadBytes)),
+    sdkMod.computeAchSwapRegisterPayloadHash(account, pk),
+  );
+  const attPayloadBytes = sdkMod.concatBytes(sdkMod.addressWord(account), sdkMod.hexToBytes(pk), sdkMod.hexToBytes(userHash));
+  assert.equal(
+    hexOf(demoMod.keccak256Bytes(attPayloadBytes)),
+    sdkMod.computeAchSwapAttestPayloadHash(account, pk, userHash),
+  );
+
+  // Verify popup.js contains BOTH Arc Official and AchSwap registry targets
+  const popupSrc = fs.readFileSync(path.join(EXT_DIST, "popup.js"), "utf8");
+  assert.ok(popupSrc.includes("0x878231F41DA08c3F5dE43a3dD552634262De2BD8"));
+  assert.ok(popupSrc.includes("0xd3603c7C55352bc18081AEeD5bDA11E5b869b5cf"));
+
+  // Background UI commands: SET_UI_PREFS & SIGN_REGISTRY_DIGEST (blocks DEV TEST KEY & bad digests)
+  const bg = await bootMockBackground();
+  bg.setCryptoWorkerHook(async (payload) => {
+    if (payload.op === "keygen") {
+      return { ok: true, result: { publicKeyHex: pk, secretKeyHex: "0x" + "22".repeat(64) } };
+    }
+    if (payload.op === "sign") {
+      return { ok: true, result: { signatureHex: fakeSig, durationMs: 12 } };
+    }
+    if (payload.op === "verify") {
+      return { ok: true, result: { valid: true, durationMs: 2 } };
+    }
+    return { ok: false, error: "unexpected" };
+  });
+
+  const initRes = await bg.sendUi("INIT_VAULT", { passphrase: "correct-horse-battery-staple" });
+  assert.equal(initRes.ok, true);
+  assert.equal(initRes.result.uiPrefs.registryTarget, "arc");
+
+  const prefRes = await bg.sendUi("SET_UI_PREFS", { registryTarget: "achswap", evmAddress: account });
+  assert.equal(prefRes.ok, true);
+  assert.equal(prefRes.result.uiPrefs.registryTarget, "achswap");
+  assert.equal(prefRes.result.uiPrefs.evmAddress, account);
+
+  const badPref = await bg.sendUi("SET_UI_PREFS", { evmAddress: "not-an-address" });
+  assert.equal(badPref.ok, false);
+
+  const signOk = await bg.sendUi("SIGN_REGISTRY_DIGEST", { digestHex: userHash });
+  assert.equal(signOk.ok, true);
+  assert.equal(signOk.result.signatureHex, fakeSig);
+
+  const badDigest = await bg.sendUi("SIGN_REGISTRY_DIGEST", { digestHex: "0x1234" });
+  assert.equal(badDigest.ok, false);
+
+  // Dev test keys MUST be rejected from SIGN_REGISTRY_DIGEST
+  await bg.sendUi("UPDATE_SETTINGS", { developerMode: true });
+  await bg.sendUi("IMPORT_DEV_SEED_KEY", { label: "DEV", seed48Hex: "0x" + "33".repeat(48) });
+  const devDenied = await bg.sendUi("SIGN_REGISTRY_DIGEST", { digestHex: userHash });
+  assert.equal(devDenied.ok, false);
+  assert.match(devDenied.error, /DEV TEST KEY/);
 });

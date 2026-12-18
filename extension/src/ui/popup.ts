@@ -1,22 +1,44 @@
 /**
  * Arc PQ Signer — Main Extension Popup UI
  *
- * Strictly zero innerHTML on untrusted data (DOM node builders + textContent only).
- * Strict MV3 CSP compliant (zero inline scripts or styles).
+ * Strictly zero innerHTML on any data (DOM node builders + textContent + createElementNS SVG only).
+ * Strict MV3 CSP compliant (zero inline scripts, zero inline styles, zero remote assets).
  */
 
 import {
+  ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET,
+  ACHSWAP_PQ_PURPOSE_ATTEST,
+  ACHSWAP_PQ_PURPOSE_REGISTER_POP,
   ARC_MAINNET_CHAIN_ID,
   ARC_PQ_PRECOMPILE_ADDRESS,
   ARC_PQ_VERIFY_SELECTOR,
   CIRCLE_PQ_REGISTRY_MAINNET,
   CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S,
+  buildAchSwapAttestTx,
+  buildAchSwapRegisterKeyTx,
+  buildCirclePQRegistryRegisterTx,
   bytesToHex,
+  computeAchSwapAttestPayloadHash,
+  computeAchSwapRegisterPayloadHash,
   computeArcPQDigestV1,
-  encodeCirclePQRegistryRegisterCalldata,
+  encodeCirclePQRegistryRevokeCalldata,
+  keccak256Utf8,
+  readAchSwapPQRegistryOnArc,
+  readCirclePQRegistryOnArc,
+  simulateCallOnArc,
+  type AchSwapPQRegistryStatus,
   type ArcPQAccount,
+  type ArcPQRegistryTarget,
+  type ArcRpcSimulationResult,
+  type CirclePQRegistryStatus,
   type HexString,
 } from "../../../sdk/src/index.js";
+import { createBrandEmblem, createIcon } from "./icons.js";
+
+interface UiPrefs {
+  registryTarget: ArcPQRegistryTarget;
+  evmAddress: string;
+}
 
 interface UiState {
   hasVault: boolean;
@@ -24,6 +46,7 @@ interface UiState {
   activeKeyId: string | null;
   accounts: ArcPQAccount[];
   settings: { idleLockMinutes: number; developerMode: boolean };
+  uiPrefs?: UiPrefs;
   permissions: Array<{ origin: string; connectedAt: string }>;
   pendingRequests: Array<{ requestId: string; origin: string; payload: { kind: string } }>;
 }
@@ -48,11 +71,34 @@ interface PlaygroundResult {
   } | null;
 }
 
+interface BuiltRegistryTx {
+  registryTarget: ArcPQRegistryTarget;
+  actionLabel: string;
+  to: HexString;
+  data: HexString;
+  dataBytes: number;
+  revokeData?: HexString;
+  signatureHex?: HexString;
+  digestHex?: HexString;
+  signDurationMs?: number;
+  simulation: ArcRpcSimulationResult | null;
+  note?: string;
+}
+
 const PHASE0_DEMO_SEED_48 =
   "0x2a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f40516273849";
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const SIM_FALLBACK_FROM = "0x000000000000000000000000000000000000dEaD" as HexString;
 
 let state: UiState | null = null;
-let activeTab: "keys" | "playground" | "settings" = "keys";
+let activeTab: "keys" | "register" | "verify" | "settings" = "keys";
+let registryTarget: ArcPQRegistryTarget = "arc";
+let achSwapMode: "registerKey" | "attest" = "registerKey";
+let evmAddressDraft = "";
+let attestStatementDraft = "Post-quantum verified on Arc Mainnet";
+let circleStatus: CirclePQRegistryStatus | null = null;
+let achSwapStatus: AchSwapPQRegistryStatus | null = null;
+let builtRegistryTx: BuiltRegistryTx | null = null;
 let statusMsg: { text: string; tone: "info" | "error" | "ok" } | null = null;
 let busyText: string | null = null;
 let playgroundResult: PlaygroundResult | null = null;
@@ -78,6 +124,16 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+function shortHex(hex: string, head = 10, tail = 8): string {
+  if (hex.length <= head + tail + 3) return hex;
+  return `${hex.slice(0, head)}…${hex.slice(-tail)}`;
+}
+
+function getActiveAccount(): ArcPQAccount | null {
+  if (!state || state.accounts.length === 0) return null;
+  return state.accounts.find((a) => a.keyId === state?.activeKeyId) ?? state.accounts[0] ?? null;
+}
+
 async function sendUiCmd<T = UiState>(action: string, extra: Record<string, unknown> = {}): Promise<T> {
   const resp = (await chrome.runtime.sendMessage({
     type: "ARC_PQ_UI_CMD",
@@ -85,7 +141,13 @@ async function sendUiCmd<T = UiState>(action: string, extra: Record<string, unkn
     ...extra,
   })) as { ok: boolean; result?: T; error?: string } | undefined;
   if (!resp || !resp.ok) {
-    throw new Error(resp?.error || "Extension background error");
+    const errMsg = resp?.error || "Extension background error";
+    if (errMsg.startsWith("Unknown UI command:")) {
+      throw new Error(
+        "Background service worker is still on an older build — click Reload (↻) on Arc PQ Signer in chrome://extensions and retry.",
+      );
+    }
+    throw new Error(errMsg);
   }
   return resp.result as T;
 }
@@ -97,18 +159,38 @@ function setStatus(text: string | null, tone: "info" | "error" | "ok" = "info") 
 
 async function copyText(text: string, label: string) {
   await navigator.clipboard.writeText(text);
-  setStatus(`Copied ${label} to clipboard`, "ok");
+  setStatus(`Copied ${label}`, "ok");
+}
+
+function syncPrefsFromState(nextState: UiState) {
+  if (nextState.uiPrefs) {
+    registryTarget = nextState.uiPrefs.registryTarget === "achswap" ? "achswap" : "arc";
+    if (!evmAddressDraft && nextState.uiPrefs.evmAddress) {
+      evmAddressDraft = nextState.uiPrefs.evmAddress;
+    }
+  }
+}
+
+async function persistPrefs(patch: Partial<UiPrefs>) {
+  try {
+    state = await sendUiCmd<UiState>("SET_UI_PREFS", patch as Record<string, unknown>);
+  } catch {
+    // Non-fatal UI convenience save
+  }
 }
 
 function buildHeader(): HTMLElement {
   const lockBtn = state?.unlocked
-    ? el("button", { class: "btn btn-sm", type: "button" }, "Lock")
+    ? el("button", { class: "btn btn-ghost btn-sm", type: "button", title: "Lock vault" }, createIcon("lock", 12), "Lock")
     : null;
   if (lockBtn) {
     lockBtn.addEventListener("click", async () => {
       try {
         state = await sendUiCmd<UiState>("LOCK_VAULT");
         playgroundResult = null;
+        builtRegistryTx = null;
+        circleStatus = null;
+        achSwapStatus = null;
         setStatus("Vault locked", "info");
       } catch (e) {
         setStatus(e instanceof Error ? e.message : "Lock failed", "error");
@@ -121,20 +203,26 @@ function buildHeader(): HTMLElement {
     { class: "header" },
     el(
       "div",
-      {},
-      el("div", { class: "brand-title" }, "Arc PQ Signer"),
-      el("div", { class: "brand-sub" }, "Developed by AchSwap"),
+      { class: "brand-lockup" },
+      createBrandEmblem(34),
       el(
         "div",
-        { class: "pills" },
-        el("span", { class: "pill" }, "SLH-DSA-SHA2-128s"),
-        el("span", { class: "pill pill-warn" }, "Experimental"),
-        state?.settings.developerMode
-          ? el("span", { class: "pill pill-danger" }, "Dev Mode")
-          : null,
+        { class: "brand-meta" },
+        el(
+          "div",
+          { class: "brand-title-row" },
+          el("span", { class: "brand-title" }, "Arc PQ Signer"),
+          el("span", { class: "pill pill-cyan" }, "FIPS 205"),
+          state?.settings.developerMode ? el("span", { class: "pill pill-danger" }, "Dev") : null,
+        ),
+        el(
+          "div",
+          { class: "brand-sub" },
+          el("span", {}, "by AchSwap · Arc Mainnet (5042)"),
+        ),
       ),
     ),
-    lockBtn,
+    el("div", { class: "header-actions" }, lockBtn),
   );
 }
 
@@ -153,12 +241,17 @@ function buildInitView(): HTMLElement {
     type: "text",
     value: "Primary Arc PQ Key",
   });
-  const submitBtn = el("button", { class: "btn btn-primary", type: "submit" }, "Create Encrypted Vault & First Key");
+  const submitBtn = el(
+    "button",
+    { class: "btn btn-primary btn-block", type: "submit" },
+    createIcon("spark", 14),
+    "Create Encrypted Vault & First Key",
+  );
 
   const form = el(
     "form",
-    { class: "card" },
-    el("div", { class: "section-title" }, "Initialize Non-Custodial Vault"),
+    { class: "card card-hero" },
+    el("div", { class: "section-title" }, createIcon("shield", 13), "Initialize Non-Custodial Vault"),
     el(
       "div",
       { class: "muted" },
@@ -187,6 +280,7 @@ function buildInitView(): HTMLElement {
         passphrase: passInput.value,
         initialLabel: labelInput.value || "Primary Arc PQ Key",
       });
+      syncPrefsFromState(state);
       busyText = null;
       setStatus("Encrypted vault created", "ok");
     } catch (e) {
@@ -206,11 +300,15 @@ function buildUnlockView(): HTMLElement {
   });
   const form = el(
     "form",
-    { class: "card" },
-    el("div", { class: "section-title" }, "Vault Locked"),
-    el("div", { class: "muted" }, "Unlock locally to view keys, approve requests, or use the Arc precompile playground."),
+    { class: "card card-hero" },
+    el("div", { class: "section-title" }, createIcon("lock", 13), "Vault Locked"),
+    el(
+      "div",
+      { class: "muted" },
+      "Unlock locally to manage keys, register on Arc Official or AchSwap registries, approve dApp requests, or verify signatures.",
+    ),
     el("label", { class: "field" }, "Passphrase", passInput),
-    el("button", { class: "btn btn-primary", type: "submit" }, "Unlock Vault"),
+    el("button", { class: "btn btn-primary btn-block", type: "submit" }, "Unlock Vault"),
   );
 
   form.addEventListener("submit", async (ev) => {
@@ -219,6 +317,7 @@ function buildUnlockView(): HTMLElement {
     render();
     try {
       state = await sendUiCmd<UiState>("UNLOCK_VAULT", { passphrase: passInput.value });
+      syncPrefsFromState(state);
       busyText = null;
       setStatus(null);
     } catch (e) {
@@ -231,13 +330,13 @@ function buildUnlockView(): HTMLElement {
 }
 
 function buildKeysTab(): HTMLElement {
-  const wrap = el("div", { class: "kv-grid" });
+  const wrap = el("div", { class: "stack" });
 
   if (state && state.pendingRequests.length > 0) {
     const pendingCard = el(
       "div",
       { class: "card card-warn" },
-      el("div", { class: "section-title" }, `Pending Requests (${state.pendingRequests.length})`),
+      el("div", { class: "section-title" }, createIcon("alert", 13), `Pending Approvals (${state.pendingRequests.length})`),
     );
     for (const p of state.pendingRequests) {
       const openBtn = el("button", { class: "btn btn-sm btn-primary", type: "button" }, "Review");
@@ -258,46 +357,83 @@ function buildKeysTab(): HTMLElement {
     wrap.appendChild(pendingCard);
   }
 
-  const listCard = el("div", { class: "card" }, el("div", { class: "section-title" }, "SLH-DSA-SHA2-128s Keys"));
+  // Active Key Hero Card
+  const activeAcct = getActiveAccount();
+  if (activeAcct) {
+    const copyPkBtn = el("button", { class: "btn btn-sm", type: "button" }, createIcon("copy", 12), "Copy 32B Key");
+    copyPkBtn.addEventListener("click", () => void copyText(activeAcct.publicKey, "32-byte SLH-DSA public key"));
+
+    const goRegBtn = el(
+      "button",
+      { class: "btn btn-sm btn-primary", type: "button" },
+      createIcon("layers", 12),
+      "Register On-Chain",
+      createIcon("arrowRight", 12),
+    );
+    goRegBtn.addEventListener("click", () => {
+      activeTab = "register";
+      render();
+    });
+
+    const goVerifyBtn = el("button", { class: "btn btn-sm btn-ghost", type: "button" }, createIcon("shield", 12), "Verify");
+    goVerifyBtn.addEventListener("click", () => {
+      activeTab = "verify";
+      render();
+    });
+
+    wrap.appendChild(
+      el(
+        "div",
+        { class: "card card-hero" },
+        el(
+          "div",
+          { class: "row" },
+          el("span", { class: "section-title" }, el("span", { class: "dot" }), "Active Post-Quantum Key"),
+          el(
+            "div",
+            { class: "pills" },
+            activeAcct.isDevTestKey
+              ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY")
+              : el("span", { class: "pill pill-ok" }, "SLH-DSA-128s"),
+          ),
+        ),
+        el("div", { class: "hero-key-name" }, activeAcct.label),
+        el("div", { class: "mono-well" }, activeAcct.publicKey),
+        activeAcct.isDevTestKey
+          ? el("div", { class: "muted" }, "Deterministic test-seed key — isolated for testing only. Never register on mainnet.")
+          : null,
+        el("div", { class: "row-wrap" }, goRegBtn, copyPkBtn, goVerifyBtn),
+      ),
+    );
+  }
+
+  // All Vault Keys + Add Random Key
+  const listCard = el(
+    "div",
+    { class: "card" },
+    el(
+      "div",
+      { class: "row" },
+      el("span", { class: "section-title" }, createIcon("key", 12), `Vault Keys (${state?.accounts.length ?? 0})`),
+      el("span", { class: "pill pill-muted" }, "AES-256-GCM"),
+    ),
+  );
+
   for (const acct of state?.accounts ?? []) {
     const isActive = acct.keyId === state?.activeKeyId;
     const item = el("div", { class: `key-item${isActive ? " active" : ""}` });
 
-    const topRow = el(
-      "div",
-      { class: "row" },
-      el(
-        "div",
-        { class: "row-wrap" },
-        el("strong", {}, acct.label),
-        isActive ? el("span", { class: "pill pill-ok" }, "Active") : null,
-        acct.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
-      ),
-    );
-
     const actions = el("div", { class: "row-wrap" });
-    const copyBtn = el("button", { class: "btn btn-sm", type: "button" }, "Copy 32B PK");
+    const copyBtn = el("button", { class: "btn btn-sm btn-ghost", type: "button" }, createIcon("copy", 11), "Copy");
     copyBtn.addEventListener("click", () => void copyText(acct.publicKey, "32-byte public key"));
     actions.appendChild(copyBtn);
 
-    if (!acct.isDevTestKey) {
-      const regCalldataBtn = el("button", { class: "btn btn-sm", type: "button" }, "Copy Circle PQRegistry Tx");
-      regCalldataBtn.addEventListener("click", () => {
-        try {
-          const calldata = encodeCirclePQRegistryRegisterCalldata(acct.publicKey);
-          void copyText(calldata, `PQRegistry.register() calldata for ${CIRCLE_PQ_REGISTRY_MAINNET}`);
-        } catch (e) {
-          setStatus(e instanceof Error ? e.message : "Failed to encode calldata", "error");
-        }
-      });
-      actions.appendChild(regCalldataBtn);
-    }
-
     if (!isActive) {
-      const useBtn = el("button", { class: "btn btn-sm", type: "button" }, "Set Active");
+      const useBtn = el("button", { class: "btn btn-sm", type: "button" }, "Use Key");
       useBtn.addEventListener("click", async () => {
         try {
           state = await sendUiCmd<UiState>("SET_ACTIVE_KEY", { keyId: acct.keyId });
+          builtRegistryTx = null;
           setStatus(`Active key: ${acct.label}`, "ok");
         } catch (e) {
           setStatus(e instanceof Error ? e.message : "Failed", "error");
@@ -306,19 +442,26 @@ function buildKeysTab(): HTMLElement {
       actions.appendChild(useBtn);
     }
 
-    item.appendChild(topRow);
-    item.appendChild(el("div", { class: "mono" }, acct.publicKey));
-    if (acct.isDevTestKey) {
-      item.appendChild(
-        el("div", { class: "muted" }, "Deterministic test-seed key — DO NOT USE FOR REAL FUNDS."),
-      );
-    }
-    item.appendChild(actions);
+    item.appendChild(
+      el(
+        "div",
+        { class: "row" },
+        el(
+          "div",
+          { class: "row-wrap" },
+          el("strong", {}, acct.label),
+          isActive ? el("span", { class: "pill pill-ok" }, "Active") : null,
+          acct.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
+        ),
+        actions,
+      ),
+    );
+    item.appendChild(el("div", { class: "mono" }, shortHex(acct.publicKey, 18, 12)));
     listCard.appendChild(item);
   }
 
-  const newLabel = el("input", { type: "text", placeholder: "New random key label" });
-  const genBtn = el("button", { class: "btn btn-primary", type: "button" }, "Generate Random PQ Key");
+  const newLabel = el("input", { type: "text", placeholder: "New key label (optional)" });
+  const genBtn = el("button", { class: "btn btn-sm btn-primary", type: "button" }, createIcon("plus", 13), "New Key");
   genBtn.addEventListener("click", async () => {
     busyText = "Generating random SLH-DSA-SHA2-128s key in worker (~2s)...";
     render();
@@ -326,6 +469,7 @@ function buildKeysTab(): HTMLElement {
       state = await sendUiCmd<UiState>("GENERATE_KEY", {
         label: newLabel.value.trim() || `Arc PQ Key #${(state?.accounts.length ?? 0) + 1}`,
       });
+      builtRegistryTx = null;
       busyText = null;
       setStatus("Generated new SLH-DSA-SHA2-128s key", "ok");
     } catch (e) {
@@ -333,35 +477,21 @@ function buildKeysTab(): HTMLElement {
       setStatus(e instanceof Error ? e.message : "Keygen failed", "error");
     }
   });
-  listCard.appendChild(el("label", { class: "field" }, "Add Random Key", newLabel));
-  listCard.appendChild(genBtn);
+  listCard.appendChild(el("div", { class: "divider" }));
+  listCard.appendChild(el("div", { class: "input-row" }, newLabel, genBtn));
   wrap.appendChild(listCard);
-
-  wrap.appendChild(
-    el(
-      "div",
-      { class: "card" },
-      el("div", { class: "section-title" }, "Arc Official PQ Registry (Circle)"),
-      el(
-        "div",
-        { class: "muted" },
-        "Anchor your raw 32-byte SLH-DSA-SHA2-128s public key in Circle's immutable cross-chain PQRegistry (supported on Arc Mainnet, Base, and Ethereum). Send the copied calldata from your EVM wallet to:",
-      ),
-      el("div", { class: "mono" }, `Registry: ${CIRCLE_PQ_REGISTRY_MAINNET}`),
-      el("div", { class: "mono" }, `Scheme:   ${CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S}`),
-    ),
-  );
 
   if (state?.settings.developerMode) {
     const seedInput = el("input", {
       type: "text",
+      class: "input-mono",
       placeholder: "0x... (48 bytes / 96 hex chars)",
     });
-    const fillVectorBtn = el("button", { class: "btn btn-sm", type: "button" }, "Load Public Phase 0 Vector Seed");
+    const fillVectorBtn = el("button", { class: "btn btn-sm", type: "button" }, "Load Phase 0 Seed");
     fillVectorBtn.addEventListener("click", () => {
       seedInput.value = PHASE0_DEMO_SEED_48;
     });
-    const deriveBtn = el("button", { class: "btn btn-danger", type: "button" }, "Derive Deterministic Dev Test Key");
+    const deriveBtn = el("button", { class: "btn btn-sm btn-danger", type: "button" }, "Derive Dev Test Key");
     deriveBtn.addEventListener("click", async () => {
       busyText = "Deriving deterministic test-seed key in worker...";
       render();
@@ -370,6 +500,7 @@ function buildKeysTab(): HTMLElement {
           label: "DEV TEST SEED KEY",
           seed48Hex: seedInput.value.trim(),
         });
+        builtRegistryTx = null;
         busyText = null;
         setStatus("Derived isolated DEV TEST KEY", "info");
       } catch (e) {
@@ -386,7 +517,7 @@ function buildKeysTab(): HTMLElement {
         el(
           "div",
           { class: "muted" },
-          "Deterministic seed keys are strictly isolated for test vectors and protocol debugging. Never use them to guard real funds.",
+          "Deterministic seed keys are strictly isolated for test vectors and debugging. Never use them for real funds.",
         ),
         seedInput,
         el("div", { class: "row-wrap" }, fillVectorBtn, deriveBtn),
@@ -397,8 +528,612 @@ function buildKeysTab(): HTMLElement {
   return wrap;
 }
 
-function buildPlaygroundTab(): HTMLElement {
-  const wrap = el("div", { class: "kv-grid" });
+async function checkSelectedRegistryOnChain(): Promise<void> {
+  const addr = evmAddressDraft.trim();
+  if (!EVM_ADDRESS_RE.test(addr)) {
+    setStatus("Enter a valid 0x EVM address (40 hex chars) to check on-chain status", "error");
+    return;
+  }
+  await persistPrefs({ evmAddress: addr, registryTarget });
+
+  busyText =
+    registryTarget === "arc"
+      ? "Querying Arc Official PQRegistry (0x8782…2BD8) on Arc Mainnet..."
+      : "Querying AchSwap AchPQKeyRegistry (0xd360…b5cf) on Arc Mainnet...";
+  render();
+
+  try {
+    if (registryTarget === "arc") {
+      circleStatus = await readCirclePQRegistryOnArc(addr as HexString);
+      busyText = null;
+      setStatus(
+        circleStatus.latest && !circleStatus.latest.isRevocation
+          ? `Arc Official: Registered (entry #${circleStatus.count.toString()})`
+          : "Arc Official: Checked on-chain status",
+        "ok",
+      );
+    } else {
+      achSwapStatus = await readAchSwapPQRegistryOnArc(addr as HexString);
+      const activeAcct = getActiveAccount();
+      if (
+        achSwapStatus.registered &&
+        activeAcct &&
+        achSwapStatus.activeKey === activeAcct.publicKey.toLowerCase()
+      ) {
+        achSwapMode = "attest";
+      }
+      busyText = null;
+      setStatus(
+        achSwapStatus.registered
+          ? `AchSwap: Enrolled (Epoch ${achSwapStatus.keyEpoch.toString()} · Nonce ${achSwapStatus.nonce.toString()})`
+          : "AchSwap: Checked on-chain status",
+        "ok",
+      );
+    }
+  } catch (e) {
+    busyText = null;
+    setStatus(e instanceof Error ? e.message : "Arc Mainnet RPC lookup failed", "error");
+  }
+}
+
+async function buildAndSimulateArcOfficialTx(): Promise<void> {
+  const activeAcct = getActiveAccount();
+  if (!activeAcct) {
+    setStatus("No active PQ key selected", "error");
+    return;
+  }
+  if (activeAcct.isDevTestKey) {
+    setStatus("Refused: Never register a deterministic DEV TEST KEY in Circle's mainnet PQRegistry", "error");
+    return;
+  }
+
+  const trimmedAddr = evmAddressDraft.trim();
+  const fromAddr = EVM_ADDRESS_RE.test(trimmedAddr) ? (trimmedAddr as HexString) : SIM_FALLBACK_FROM;
+  if (EVM_ADDRESS_RE.test(trimmedAddr)) {
+    await persistPrefs({ evmAddress: trimmedAddr, registryTarget: "arc" });
+  }
+
+  busyText = "Encoding Circle PQRegistry.register() & simulating on Arc Mainnet...";
+  render();
+  try {
+    const tx = buildCirclePQRegistryRegisterTx(activeAcct.publicKey);
+    const sim = await simulateCallOnArc({ to: tx.to, data: tx.data, from: fromAddr });
+    builtRegistryTx = {
+      registryTarget: "arc",
+      actionLabel: "PQRegistry.register(SLH-DSA-SHA2-128s, pk32)",
+      to: tx.to,
+      data: tx.data,
+      dataBytes: (tx.data.length - 2) / 2,
+      revokeData: encodeCirclePQRegistryRevokeCalldata(),
+      simulation: sim,
+      note: "Send 0 USDC with this calldata from MetaMask / Rabby on Arc Mainnet (5042), Base (8453), or Ethereum — or use the Demo dApp / AchSwap Preferences for 1-click MetaMask send.",
+    };
+    busyText = null;
+    setStatus(
+      sim.ok
+        ? `Arc Official calldata ready · Live simulation PASS${sim.estimatedGas ? ` (~${sim.estimatedGas.toString()} gas)` : ""}`
+        : `Calldata encoded, simulation reverted: ${sim.error || "unknown error"}`,
+      sim.ok ? "ok" : "error",
+    );
+  } catch (e) {
+    busyText = null;
+    setStatus(e instanceof Error ? e.message : "Failed to build Circle PQRegistry transaction", "error");
+  }
+}
+
+async function buildAndSimulateAchSwapTx(): Promise<void> {
+  const activeAcct = getActiveAccount();
+  if (!activeAcct) {
+    setStatus("No active PQ key selected", "error");
+    return;
+  }
+  if (activeAcct.isDevTestKey) {
+    setStatus("Refused: Never sign a mainnet AchPQKeyRegistry transaction with a deterministic DEV TEST KEY", "error");
+    return;
+  }
+
+  const trimmedAddr = evmAddressDraft.trim();
+  if (!EVM_ADDRESS_RE.test(trimmedAddr)) {
+    setStatus("Enter your Arc 0x EVM address first — AchPQKeyRegistry cryptographically binds your address, nonce, and epoch", "error");
+    return;
+  }
+  const account = trimmedAddr as HexString;
+  await persistPrefs({ evmAddress: account, registryTarget: "achswap" });
+
+  busyText = "Reading live nonce & epoch from AchPQKeyRegistry on Arc Mainnet...";
+  render();
+
+  try {
+    const live = await readAchSwapPQRegistryOnArc(account);
+    achSwapStatus = live;
+
+    const deadline = BigInt(Math.floor(Date.now() / 1000) + 3600);
+
+    if (achSwapMode === "registerKey") {
+      if (live.registered) {
+        busyText = null;
+        if (live.activeKey === activeAcct.publicKey.toLowerCase()) {
+          achSwapMode = "attest";
+          setStatus(
+            `Already enrolled with this key (Epoch ${live.keyEpoch.toString()}). Switched to On-Chain Attestation!`,
+            "info",
+          );
+        } else {
+          setStatus(
+            `Address already has a different PQ key enrolled (Epoch ${live.keyEpoch.toString()}). Registration is one-time ECDSA.`,
+            "error",
+          );
+        }
+        return;
+      }
+      if (live.tombstoned) {
+        busyText = null;
+        setStatus("This address was permanently revoked on AchPQKeyRegistry (irrevocable PQ tombstone).", "error");
+        return;
+      }
+
+      const payloadHash = computeAchSwapRegisterPayloadHash(account, activeAcct.publicKey);
+      const nextEpoch = live.keyEpoch + 1n;
+      const digest = computeArcPQDigestV1({
+        chainId: ARC_MAINNET_CHAIN_ID,
+        verifyingContract: ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET,
+        purpose: ACHSWAP_PQ_PURPOSE_REGISTER_POP,
+        nonce: live.nonce.toString(),
+        deadline: deadline.toString(),
+        payloadHash,
+        keyEpoch: nextEpoch.toString(),
+      });
+
+      busyText = "Signing 7,856-byte FIPS 205 Proof of Possession in worker (~12-15s)...";
+      render();
+
+      const signed = await sendUiCmd<{
+        publicKey: HexString;
+        digestHex: HexString;
+        signatureHex: HexString;
+        signDurationMs: number;
+      }>("SIGN_REGISTRY_DIGEST", { keyId: activeAcct.keyId, digestHex: digest.digestHex });
+
+      busyText = "Simulating registerKey() live through Arc 0x1800…0004 precompile...";
+      render();
+
+      const tx = buildAchSwapRegisterKeyTx(activeAcct.publicKey, deadline, signed.signatureHex);
+      const sim = await simulateCallOnArc({ to: tx.to, data: tx.data, from: account });
+
+      builtRegistryTx = {
+        registryTarget: "achswap",
+        actionLabel: "AchPQKeyRegistry.registerKey(pk, deadline, popSig)",
+        to: tx.to,
+        data: tx.data,
+        dataBytes: (tx.data.length - 2) / 2,
+        signatureHex: signed.signatureHex,
+        digestHex: signed.digestHex,
+        signDurationMs: signed.signDurationMs,
+        simulation: sim,
+        note: `Valid until ${new Date(Number(deadline) * 1000).toLocaleTimeString()} · Nonce ${live.nonce.toString()} · Epoch ${nextEpoch.toString()}. Send 0 USDC from ${shortHex(account, 8, 6)} on Arc Mainnet (5042).`,
+      };
+      busyText = null;
+      setStatus(
+        sim.ok
+          ? `AchSwap registerKey() verified live via 0x1800…0004${sim.estimatedGas ? ` (~${sim.estimatedGas.toString()} gas)` : ""}`
+          : `Simulation reverted: ${sim.error || "unknown error"}`,
+        sim.ok ? "ok" : "error",
+      );
+    } else {
+      // On-Chain Attestation (`attest`)
+      const statement = attestStatementDraft.trim();
+      if (!statement) {
+        busyText = null;
+        setStatus("Enter a short attestation statement to sign", "error");
+        return;
+      }
+      if (!live.registered || !live.activeKey) {
+        busyText = null;
+        achSwapMode = "registerKey";
+        setStatus("Enroll your PQ key on AchPQKeyRegistry first before posting an attestation", "error");
+        return;
+      }
+      if (live.activeKey !== activeAcct.publicKey.toLowerCase()) {
+        busyText = null;
+        setStatus(
+          `Active vault key (${shortHex(activeAcct.publicKey, 8, 6)}) does not match on-chain AchSwap key (${shortHex(live.activeKey, 8, 6)}). Switch active key on the Keys tab.`,
+          "error",
+        );
+        return;
+      }
+
+      const userPayloadHash = keccak256Utf8(statement);
+      const boundPayloadHash = computeAchSwapAttestPayloadHash(account, activeAcct.publicKey, userPayloadHash);
+      const digest = computeArcPQDigestV1({
+        chainId: ARC_MAINNET_CHAIN_ID,
+        verifyingContract: ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET,
+        purpose: ACHSWAP_PQ_PURPOSE_ATTEST,
+        nonce: live.nonce.toString(),
+        deadline: deadline.toString(),
+        payloadHash: boundPayloadHash,
+        keyEpoch: live.keyEpoch.toString(),
+      });
+
+      busyText = "Signing 7,856-byte FIPS 205 attestation in worker (~12-15s)...";
+      render();
+
+      const signed = await sendUiCmd<{
+        publicKey: HexString;
+        digestHex: HexString;
+        signatureHex: HexString;
+        signDurationMs: number;
+      }>("SIGN_REGISTRY_DIGEST", { keyId: activeAcct.keyId, digestHex: digest.digestHex });
+
+      busyText = "Simulating attest() live through Arc 0x1800…0004 precompile...";
+      render();
+
+      const tx = buildAchSwapAttestTx(account, userPayloadHash, deadline, signed.signatureHex);
+      const sim = await simulateCallOnArc({ to: tx.to, data: tx.data, from: account });
+
+      builtRegistryTx = {
+        registryTarget: "achswap",
+        actionLabel: "AchPQKeyRegistry.attest(account, payloadHash, deadline, sig)",
+        to: tx.to,
+        data: tx.data,
+        dataBytes: (tx.data.length - 2) / 2,
+        signatureHex: signed.signatureHex,
+        digestHex: signed.digestHex,
+        signDurationMs: signed.signDurationMs,
+        simulation: sim,
+        note: `Statement hash: ${shortHex(userPayloadHash, 12, 8)} · Nonce ${live.nonce.toString()} · Epoch ${live.keyEpoch.toString()}. Any Arc wallet can relay this transaction.`,
+      };
+      busyText = null;
+      setStatus(
+        sim.ok
+          ? `AchSwap attest() verified live via 0x1800…0004${sim.estimatedGas ? ` (~${sim.estimatedGas.toString()} gas)` : ""}`
+          : `Simulation reverted: ${sim.error || "unknown error"}`,
+        sim.ok ? "ok" : "error",
+      );
+    }
+  } catch (e) {
+    busyText = null;
+    setStatus(e instanceof Error ? e.message : "AchSwap registry action failed", "error");
+  }
+}
+
+function buildRegisterTab(): HTMLElement {
+  const wrap = el("div", { class: "stack" });
+  const activeAcct = getActiveAccount();
+
+  // Prominent Dual-Registry Segmented Toggle (Arc Official | AchSwap)
+  const arcOpt = el(
+    "button",
+    {
+      class: `reg-option${registryTarget === "arc" ? " active-arc" : ""}`,
+      type: "button",
+      disabled: Boolean(busyText),
+    },
+    el("div", { class: "reg-option-title" }, "Arc Official", registryTarget === "arc" ? el("span", { class: "dot" }) : null),
+    el("div", { class: "reg-option-sub" }, "0x8782…2BD8 · Circle"),
+  );
+  arcOpt.addEventListener("click", () => {
+    if (registryTarget === "arc") return;
+    registryTarget = "arc";
+    builtRegistryTx = null;
+    statusMsg = null;
+    void persistPrefs({ registryTarget: "arc" });
+    render();
+  });
+
+  const achOpt = el(
+    "button",
+    {
+      class: `reg-option${registryTarget === "achswap" ? " active-achswap" : ""}`,
+      type: "button",
+      disabled: Boolean(busyText),
+    },
+    el("div", { class: "reg-option-title" }, "AchSwap", registryTarget === "achswap" ? el("span", { class: "dot" }) : null),
+    el("div", { class: "reg-option-sub" }, "0xd360…b5cf · 0x1800…04"),
+  );
+  achOpt.addEventListener("click", () => {
+    if (registryTarget === "achswap") return;
+    registryTarget = "achswap";
+    builtRegistryTx = null;
+    statusMsg = null;
+    void persistPrefs({ registryTarget: "achswap" });
+    render();
+  });
+
+  wrap.appendChild(el("div", { class: "registry-switch" }, arcOpt, achOpt));
+
+  // Selected Registry Info Card
+  const isArc = registryTarget === "arc";
+  const contractAddr = isArc ? CIRCLE_PQ_REGISTRY_MAINNET : ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET;
+  const copyContractBtn = el("button", { class: "btn btn-sm btn-ghost", type: "button" }, createIcon("copy", 11), "Copy");
+  copyContractBtn.addEventListener("click", () =>
+    void copyText(contractAddr, isArc ? "Circle PQRegistry address" : "AchPQKeyRegistry address"),
+  );
+
+  const infoCard = el(
+    "div",
+    { class: `card ${isArc ? "card-arc" : "card-achswap"}` },
+    el(
+      "div",
+      { class: "row" },
+      el("span", { class: "section-title" }, isArc ? "Circle Official PQRegistry" : "AchSwap PQ Key Registry"),
+      el(
+        "span",
+        { class: isArc ? "pill pill-cyan" : "pill pill-ok" },
+        isArc ? "Key Anchor · Multi-Chain" : "0x1800…0004 On-Chain Verify",
+      ),
+    ),
+    el(
+      "div",
+      { class: "muted" },
+      isArc
+        ? "Official Circle immutable PQRegistry (Arc 5042, Base 8453, Ethereum). Anchors your raw 32-byte SLH-DSA-SHA2-128s public key directly with no signature overhead (~139k gas)."
+        : "AchSwap's immutable Arc-native precompile registry (Sourcify exact_match). Verifies real 7,856-byte FIPS 205 Proof-of-Possession & attestations live via Arc's 0x1800…0004 precompile.",
+    ),
+    el(
+      "div",
+      { class: "kv-row" },
+      el("span", { class: "kv-label" }, "Contract Address"),
+      el("div", { class: "row" }, el("span", { class: "mono" }, contractAddr), copyContractBtn),
+    ),
+    isArc
+      ? el(
+          "div",
+          { class: "kv-row" },
+          el("span", { class: "kv-label" }, "SLH-DSA-SHA2-128s Scheme Code"),
+          el("span", { class: "mono" }, CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S),
+        )
+      : null,
+  );
+  wrap.appendChild(infoCard);
+
+  // Account Lookup + Action Card
+  const addrInput = el("input", {
+    type: "text",
+    class: "input-mono",
+    value: evmAddressDraft,
+    placeholder: "0x... your Arc Mainnet EVM wallet address",
+  });
+  addrInput.addEventListener("input", () => {
+    evmAddressDraft = addrInput.value;
+  });
+
+  const checkBtn = el(
+    "button",
+    { class: "btn btn-sm", type: "button", disabled: Boolean(busyText) },
+    createIcon("refresh", 12),
+    "Check",
+  );
+  checkBtn.addEventListener("click", () => void checkSelectedRegistryOnChain());
+
+  const actionCard = el(
+    "div",
+    { class: "card" },
+    el(
+      "div",
+      { class: "row" },
+      el("span", { class: "section-title" }, isArc ? "Arc Official Action" : "AchSwap Precompile Action"),
+      activeAcct
+        ? el("span", { class: activeAcct.isDevTestKey ? "pill pill-danger" : "pill" }, activeAcct.isDevTestKey ? "DEV TEST KEY" : activeAcct.label)
+        : null,
+    ),
+    el(
+      "label",
+      { class: "field" },
+      isArc ? "Arc EVM Address (optional for build, required for status check)" : "Arc EVM Address (bound into FIPS 205 digest)",
+      el("div", { class: "input-row" }, addrInput, checkBtn),
+    ),
+  );
+
+  // Render live on-chain lookup result for the selected registry
+  if (isArc && circleStatus) {
+    const latest = circleStatus.latest;
+    const isActiveOnChain = Boolean(latest && !latest.isRevocation);
+    const matchesKey = Boolean(
+      isActiveOnChain &&
+        activeAcct &&
+        latest!.payload.toLowerCase() === activeAcct.publicKey.toLowerCase(),
+    );
+    actionCard.appendChild(
+      el(
+        "div",
+        { class: "kv-row" },
+        el(
+          "div",
+          { class: "row" },
+          el("span", { class: "kv-label" }, "On-Chain Status · Arc Official"),
+          el(
+            "span",
+            { class: `pill ${matchesKey ? "pill-ok" : isActiveOnChain ? "pill-warn" : "pill-muted"}` },
+            matchesKey
+              ? "Registered · Matches Key"
+              : isActiveOnChain
+                ? "Registered · Other Key"
+                : latest?.isRevocation
+                  ? "Revoked"
+                  : "Not Registered",
+          ),
+        ),
+        latest
+          ? el(
+              "div",
+              { class: "muted" },
+              `Entries: ${circleStatus.count.toString()} · Block #${latest.blockNumber.toString()} · Key: ${latest.payload === "0x" ? "(none)" : shortHex(latest.payload, 14, 10)}`,
+            )
+          : el("div", { class: "muted" }, "No PQ key anchored for this address yet."),
+      ),
+    );
+  } else if (!isArc && achSwapStatus) {
+    const matchesKey = Boolean(
+      achSwapStatus.registered &&
+        activeAcct &&
+        achSwapStatus.activeKey === activeAcct.publicKey.toLowerCase(),
+    );
+    actionCard.appendChild(
+      el(
+        "div",
+        { class: "kv-row" },
+        el(
+          "div",
+          { class: "row" },
+          el("span", { class: "kv-label" }, "On-Chain Status · AchSwap"),
+          el(
+            "span",
+            {
+              class: `pill ${matchesKey ? "pill-ok" : achSwapStatus.tombstoned ? "pill-danger" : achSwapStatus.registered ? "pill-warn" : "pill-muted"}`,
+            },
+            matchesKey
+              ? "Enrolled · Matches Key"
+              : achSwapStatus.tombstoned
+                ? "Revoked (Tombstoned)"
+                : achSwapStatus.registered
+                  ? "Enrolled · Other Key"
+                  : "Not Enrolled",
+          ),
+        ),
+        el(
+          "div",
+          { class: "muted" },
+          `Epoch ${achSwapStatus.keyEpoch.toString()} · Nonce ${achSwapStatus.nonce.toString()}${achSwapStatus.activeKey ? ` · Key ${shortHex(achSwapStatus.activeKey, 12, 8)}` : ""}`,
+        ),
+      ),
+    );
+  }
+
+  if (isArc) {
+    const buildCircleBtn = el(
+      "button",
+      { class: "btn btn-cyan btn-block", type: "button", disabled: Boolean(busyText) || Boolean(activeAcct?.isDevTestKey) },
+      createIcon("spark", 14),
+      "Build & Simulate register() on Arc Mainnet",
+    );
+    buildCircleBtn.addEventListener("click", () => void buildAndSimulateArcOfficialTx());
+    actionCard.appendChild(buildCircleBtn);
+  } else {
+    const enrollBtn = el(
+      "button",
+      { class: `sub-tab-btn${achSwapMode === "registerKey" ? " active" : ""}`, type: "button", disabled: Boolean(busyText) },
+      "Enroll Key (PoP)",
+    );
+    enrollBtn.addEventListener("click", () => {
+      achSwapMode = "registerKey";
+      builtRegistryTx = null;
+      render();
+    });
+    const attestBtn = el(
+      "button",
+      { class: `sub-tab-btn${achSwapMode === "attest" ? " active" : ""}`, type: "button", disabled: Boolean(busyText) },
+      "On-Chain Attestation",
+    );
+    attestBtn.addEventListener("click", () => {
+      achSwapMode = "attest";
+      builtRegistryTx = null;
+      render();
+    });
+    actionCard.appendChild(el("div", { class: "sub-tabs" }, enrollBtn, attestBtn));
+
+    if (achSwapMode === "attest") {
+      const stmtInput = el("input", {
+        type: "text",
+        value: attestStatementDraft,
+        placeholder: "Statement to attest on-chain (hashed via keccak256)",
+      });
+      stmtInput.addEventListener("input", () => {
+        attestStatementDraft = stmtInput.value;
+      });
+      actionCard.appendChild(el("label", { class: "field" }, "Attestation Statement", stmtInput));
+    }
+
+    const buildAchBtn = el(
+      "button",
+      { class: "btn btn-primary btn-block", type: "button", disabled: Boolean(busyText) || Boolean(activeAcct?.isDevTestKey) },
+      createIcon("shield", 14),
+      achSwapMode === "registerKey"
+        ? "Sign PoP & Simulate registerKey() (~14s)"
+        : "Sign & Simulate attest() (~14s)",
+    );
+    buildAchBtn.addEventListener("click", () => void buildAndSimulateAchSwapTx());
+    actionCard.appendChild(buildAchBtn);
+  }
+
+  wrap.appendChild(actionCard);
+
+  // Built + Simulated Result Card
+  if (builtRegistryTx && builtRegistryTx.registryTarget === registryTarget) {
+    const b = builtRegistryTx;
+    const simOk = Boolean(b.simulation?.ok);
+    const copyToBtn = el("button", { class: "btn btn-sm", type: "button" }, createIcon("copy", 11), "Copy To");
+    copyToBtn.addEventListener("click", () => void copyText(b.to, "registry contract address"));
+
+    const copyDataBtn = el(
+      "button",
+      { class: "btn btn-sm btn-primary", type: "button" },
+      createIcon("copy", 11),
+      `Copy Calldata (${b.dataBytes} B)`,
+    );
+    copyDataBtn.addEventListener("click", () => void copyText(b.data, `${b.actionLabel} calldata`));
+
+    const copyRevokeBtn = b.revokeData
+      ? el("button", { class: "btn btn-sm btn-ghost", type: "button" }, createIcon("copy", 11), "Copy revoke()")
+      : null;
+    if (copyRevokeBtn && b.revokeData) {
+      copyRevokeBtn.addEventListener("click", () => void copyText(b.revokeData!, "PQRegistry.revoke() calldata"));
+    }
+
+    const copySigBtn = b.signatureHex
+      ? el("button", { class: "btn btn-sm btn-ghost", type: "button" }, createIcon("copy", 11), "Copy 7,856B Sig")
+      : null;
+    if (copySigBtn && b.signatureHex) {
+      copySigBtn.addEventListener("click", () => void copyText(b.signatureHex!, "7,856-byte FIPS 205 signature"));
+    }
+
+    wrap.appendChild(
+      el(
+        "div",
+        { class: `card ${simOk ? "card-ok" : "card-danger"}` },
+        el(
+          "div",
+          { class: "row" },
+          el("span", { class: "section-title" }, simOk ? createIcon("check", 13) : createIcon("alert", 13), "Ready-to-Broadcast Transaction"),
+          el("span", { class: `pill ${simOk ? "pill-ok" : "pill-danger"}` }, simOk ? "Sim PASS" : "Sim Reverted"),
+        ),
+        el(
+          "div",
+          { class: "metrics-grid" },
+          el(
+            "div",
+            { class: "metric-box" },
+            el("span", { class: "kv-label" }, "Calldata Size"),
+            el("span", { class: "metric-val" }, `${b.dataBytes.toLocaleString()} bytes`),
+          ),
+          el(
+            "div",
+            { class: "metric-box" },
+            el("span", { class: "kv-label" }, b.simulation?.estimatedGas ? "Est. Arc Gas" : "Value"),
+            el(
+              "span",
+              { class: "metric-val" },
+              b.simulation?.estimatedGas ? `${b.simulation.estimatedGas.toLocaleString()} gas` : "0 USDC",
+            ),
+          ),
+        ),
+        el("div", { class: "kv-row" }, el("span", { class: "kv-label" }, "Function"), el("span", { class: "mono" }, b.actionLabel)),
+        b.digestHex
+          ? el("div", { class: "kv-row" }, el("span", { class: "kv-label" }, "Signed Digest (32 B)"), el("span", { class: "mono" }, shortHex(b.digestHex, 18, 12)))
+          : null,
+        b.simulation && !b.simulation.ok && b.simulation.error
+          ? el("div", { class: "muted" }, `Revert reason: ${b.simulation.error}`)
+          : null,
+        b.note ? el("div", { class: "muted" }, b.note) : null,
+        el("div", { class: "row-wrap" }, copyDataBtn, copyToBtn, copyRevokeBtn, copySigBtn),
+      ),
+    );
+  }
+
+  return wrap;
+}
+
+function buildVerifyTab(): HTMLElement {
+  const wrap = el("div", { class: "stack" });
   const msgInput = el("textarea", {}, "Hello Arc Mainnet Post-Quantum Precompile!");
   const modeSelect = el(
     "select",
@@ -409,7 +1144,8 @@ function buildPlaygroundTab(): HTMLElement {
   const liveCheck = el("input", { type: "checkbox", checked: true });
   const runBtn = el(
     "button",
-    { class: "btn btn-primary", type: "button" },
+    { class: "btn btn-primary btn-block", type: "button", disabled: Boolean(busyText) },
+    createIcon("shield", 14),
     "Sign & Verify on Arc Mainnet (Read-Only)",
   );
 
@@ -446,7 +1182,7 @@ function buildPlaygroundTab(): HTMLElement {
       setStatus("Signed and verified successfully", "ok");
     } catch (e) {
       busyText = null;
-      setStatus(e instanceof Error ? e.message : "Playground signing failed", "error");
+      setStatus(e instanceof Error ? e.message : "Verification signing failed", "error");
     }
   });
 
@@ -454,11 +1190,16 @@ function buildPlaygroundTab(): HTMLElement {
     el(
       "div",
       { class: "card" },
-      el("div", { class: "section-title" }, "Arc Precompile Playground (Read-Only)"),
+      el(
+        "div",
+        { class: "row" },
+        el("span", { class: "section-title" }, createIcon("shield", 13), "Arc Precompile Verifier"),
+        el("span", { class: "pill pill-cyan" }, "Read-Only · Free"),
+      ),
       el(
         "div",
         { class: "muted" },
-        `Tests live Pure FIPS 205 verification via eth_call against ${ARC_PQ_PRECOMPILE_ADDRESS} (selector ${ARC_PQ_VERIFY_SELECTOR}). Free, zero gas spent — read-only verification only, NOT an on-chain attestation.`,
+        `Tests live Pure FIPS 205 verification via eth_call against ${ARC_PQ_PRECOMPILE_ADDRESS} (selector ${ARC_PQ_VERIFY_SELECTOR}). Zero gas spent — does not broadcast a transaction.`,
       ),
       el("label", { class: "field" }, "Payload Format", modeSelect),
       el("label", { class: "field" }, "Message", msgInput),
@@ -466,7 +1207,7 @@ function buildPlaygroundTab(): HTMLElement {
         "label",
         { class: "check-row" },
         liveCheck,
-        el("span", {}, "Run read-only eth_call on rpc.mainnet.arc.io (Chain 5042)"),
+        el("span", {}, "Verify live via eth_call on rpc.mainnet.arc.io (Chain 5042)"),
       ),
       runBtn,
     ),
@@ -474,49 +1215,59 @@ function buildPlaygroundTab(): HTMLElement {
 
   if (playgroundResult) {
     const r = playgroundResult;
-    const copySigBtn = el("button", { class: "btn btn-sm", type: "button" }, "Copy 7,856B Sig");
+    const copySigBtn = el("button", { class: "btn btn-sm", type: "button" }, createIcon("copy", 11), "Copy 7,856B Sig");
     copySigBtn.addEventListener("click", () => void copyText(r.signatureHex, "7,856-byte signature"));
-    const copyCdBtn = el("button", { class: "btn btn-sm", type: "button" }, `Copy ${r.calldataBytes}B Calldata`);
+    const copyCdBtn = el("button", { class: "btn btn-sm btn-ghost", type: "button" }, createIcon("copy", 11), `Copy ${r.calldataBytes}B Calldata`);
     copyCdBtn.addEventListener("click", () => void copyText(r.calldataHex, "precompile calldata"));
 
-    const resCard = el(
-      "div",
-      { class: "card" },
-      el("div", { class: "section-title" }, "Verification Result"),
+    const allOk = r.localVerify.valid && (!r.liveVerify || r.liveVerify.verified);
+    wrap.appendChild(
       el(
         "div",
-        { class: "pills" },
-        r.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
+        { class: `card ${allOk ? "card-ok" : "card-danger"}` },
         el(
-          "span",
-          { class: `pill ${r.localVerify.valid ? "pill-ok" : "pill-danger"}` },
-          `Local @noble: ${r.localVerify.valid ? "VALID" : "INVALID"} (${r.localVerify.durationMs}ms)`,
+          "div",
+          { class: "row" },
+          el("span", { class: "section-title" }, "Verification Result"),
+          r.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
         ),
-        r.liveVerify
-          ? el(
+        el(
+          "div",
+          { class: "metrics-grid" },
+          el(
+            "div",
+            { class: "metric-box" },
+            el("span", { class: "kv-label" }, "Local @noble"),
+            el("span", { class: "metric-val" }, `${r.localVerify.valid ? "VALID" : "INVALID"} (${r.localVerify.durationMs}ms)`),
+          ),
+          el(
+            "div",
+            { class: "metric-box" },
+            el("span", { class: "kv-label" }, "Arc Mainnet eth_call"),
+            el(
               "span",
-              { class: `pill ${r.liveVerify.verified ? "pill-ok" : "pill-danger"}` },
-              `Arc Mainnet eth_call: ${r.liveVerify.verified ? "TRUE" : "FALSE"}`,
-            )
-          : null,
+              { class: "metric-val" },
+              r.liveVerify ? (r.liveVerify.verified ? "TRUE (0x…01)" : "FALSE") : "Skipped",
+            ),
+          ),
+        ),
+        el(
+          "div",
+          { class: "muted" },
+          `Sign time: ${(r.signDurationMs / 1000).toFixed(2)}s · Mode: Read-Only eth_call (not an on-chain attestation)`,
+        ),
+        el("div", { class: "kv-row" }, el("span", { class: "kv-label" }, "Signed Message / Digest"), el("span", { class: "mono" }, shortHex(r.messageHex, 20, 14))),
+        el("div", { class: "kv-row" }, el("span", { class: "kv-label" }, "Public Key (32 B)"), el("span", { class: "mono" }, shortHex(r.publicKey, 20, 14))),
+        el("div", { class: "row-wrap" }, copySigBtn, copyCdBtn),
       ),
-      el(
-        "div",
-        { class: "muted" },
-        `Sign time: ${(r.signDurationMs / 1000).toFixed(2)}s · Mode: Read-Only eth_call (not an on-chain attestation)`,
-      ),
-      el("div", { class: "kv-row" }, el("span", { class: "kv-label" }, "Signed Message / Digest"), el("span", { class: "mono" }, r.messageHex)),
-      el("div", { class: "kv-row" }, el("span", { class: "kv-label" }, "Public Key (32 B)"), el("span", { class: "mono" }, r.publicKey)),
-      el("div", { class: "row-wrap" }, copySigBtn, copyCdBtn),
     );
-    wrap.appendChild(resCard);
   }
 
   return wrap;
 }
 
 function buildSettingsTab(): HTMLElement {
-  const wrap = el("div", { class: "kv-grid" });
+  const wrap = el("div", { class: "stack" });
 
   // Connected origins
   const permCard = el("div", { class: "card" }, el("div", { class: "section-title" }, "Connected Origins"));
@@ -557,7 +1308,7 @@ function buildSettingsTab(): HTMLElement {
     max: "120",
     value: String(state?.settings.idleLockMinutes ?? 15),
   });
-  const saveBtn = el("button", { class: "btn btn-primary", type: "button" }, "Save Settings");
+  const saveBtn = el("button", { class: "btn btn-primary btn-block", type: "button" }, "Save Settings");
   saveBtn.addEventListener("click", async () => {
     try {
       state = await sendUiCmd<UiState>("UPDATE_SETTINGS", {
@@ -574,7 +1325,7 @@ function buildSettingsTab(): HTMLElement {
     el(
       "div",
       { class: "card" },
-      el("div", { class: "section-title" }, "Security & Developer Controls"),
+      el("div", { class: "section-title" }, createIcon("sliders", 13), "Security & Developer Controls"),
       el("label", { class: "field" }, "Idle Auto-Lock (minutes)", idleInput),
       el(
         "label",
@@ -593,7 +1344,7 @@ function buildSettingsTab(): HTMLElement {
   // Reset vault
   const resetBtn = el(
     "button",
-    { class: "btn btn-danger", type: "button" },
+    { class: "btn btn-danger btn-block", type: "button" },
     resetArmed ? "Confirm Permanent Vault Wipe" : "Reset Local Vault",
   );
   resetBtn.addEventListener("click", async () => {
@@ -606,6 +1357,10 @@ function buildSettingsTab(): HTMLElement {
     try {
       state = await sendUiCmd<UiState>("RESET_VAULT");
       playgroundResult = null;
+      builtRegistryTx = null;
+      circleStatus = null;
+      achSwapStatus = null;
+      evmAddressDraft = "";
       setStatus("Local vault wiped", "info");
     } catch (e) {
       setStatus(e instanceof Error ? e.message : "Reset failed", "error");
@@ -615,7 +1370,7 @@ function buildSettingsTab(): HTMLElement {
     el(
       "div",
       { class: "card card-danger" },
-      el("div", { class: "section-title" }, "Danger Zone"),
+      el("div", { class: "section-title" }, createIcon("alert", 13), "Danger Zone"),
       el("div", { class: "muted" }, "Wipes local encrypted keys and origin permissions from this browser profile."),
       resetBtn,
     ),
@@ -632,7 +1387,7 @@ function render() {
   root.appendChild(buildHeader());
 
   if (busyText) {
-    root.appendChild(el("div", { class: "status-banner" }, busyText));
+    root.appendChild(el("div", { class: "status-banner status-busy" }, createIcon("spark", 14), busyText));
   }
   if (statusMsg) {
     const cls =
@@ -641,7 +1396,8 @@ function render() {
         : statusMsg.tone === "ok"
           ? "status-banner status-ok"
           : "status-banner";
-    root.appendChild(el("div", { class: cls }, statusMsg.text));
+    const ico = statusMsg.tone === "error" ? createIcon("alert", 14) : statusMsg.tone === "ok" ? createIcon("check", 14) : null;
+    root.appendChild(el("div", { class: cls }, ico, statusMsg.text));
   }
 
   if (!state) {
@@ -655,12 +1411,19 @@ function render() {
     root.appendChild(buildUnlockView());
   } else {
     const tabs = el("div", { class: "tabs" });
-    for (const [id, label] of [
-      ["keys", "Keys"],
-      ["playground", "Playground"],
-      ["settings", "Settings"],
-    ] as const) {
-      const b = el("button", { class: `tab-btn${activeTab === id ? " active" : ""}`, type: "button" }, label);
+    const tabDefs: ReadonlyArray<readonly [typeof activeTab, string, Parameters<typeof createIcon>[0]]> = [
+      ["keys", "Keys", "key"],
+      ["register", "Register", "layers"],
+      ["verify", "Verify", "shield"],
+      ["settings", "Settings", "sliders"],
+    ];
+    for (const [id, label, icon] of tabDefs) {
+      const b = el(
+        "button",
+        { class: `tab-btn${activeTab === id ? " active" : ""}`, type: "button" },
+        createIcon(icon, 13),
+        label,
+      );
       b.addEventListener("click", () => {
         activeTab = id;
         resetArmed = false;
@@ -671,7 +1434,8 @@ function render() {
     root.appendChild(tabs);
 
     if (activeTab === "keys") root.appendChild(buildKeysTab());
-    else if (activeTab === "playground") root.appendChild(buildPlaygroundTab());
+    else if (activeTab === "register") root.appendChild(buildRegisterTab());
+    else if (activeTab === "verify") root.appendChild(buildVerifyTab());
     else root.appendChild(buildSettingsTab());
   }
 
@@ -679,7 +1443,8 @@ function render() {
     el(
       "div",
       { class: "footer-note" },
-      "Arc PQ Signer · Experimental · Non-custodial · MIT License · No Circle/Arc endorsement implied.",
+      el("span", {}, "Arc PQ Signer · Non-custodial · MIT"),
+      el("span", {}, "Experimental · No Circle/Arc endorsement"),
     ),
   );
 }
@@ -687,6 +1452,7 @@ function render() {
 async function boot() {
   try {
     state = await sendUiCmd<UiState>("GET_STATE");
+    syncPrefsFromState(state);
   } catch (e) {
     setStatus(e instanceof Error ? e.message : "Failed to connect to background worker", "error");
   }

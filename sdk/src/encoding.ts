@@ -1,15 +1,24 @@
+import { keccak_256 } from "@noble/hashes/sha3.js";
 import {
+  ACHSWAP_PQ_ATTEST_SELECTOR,
+  ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET,
+  ACHSWAP_PQ_REGISTER_KEY_SELECTOR,
   ARC_PQ_VERIFY_SELECTOR,
+  CIRCLE_PQ_GET_REGISTRATION_SELECTOR,
   CIRCLE_PQ_REGISTER_SELECTOR,
+  CIRCLE_PQ_REGISTRATION_COUNT_SELECTOR,
   CIRCLE_PQ_REGISTRY_MAINNET,
   CIRCLE_PQ_REVOKE_SELECTOR,
   CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S,
   SLH_DSA_PUBLIC_KEY_BYTES,
   SLH_DSA_SIGNATURE_BYTES,
 } from "./constants.js";
-import type { HexString } from "./types.js";
+import type { CirclePQRegistrationRecord, HexString } from "./types.js";
 
 const HEX_RE = /^0x[0-9a-fA-F]*$/;
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
+const utf8 = new TextEncoder();
 
 export function isHexString(value: unknown): value is HexString {
   return typeof value === "string" && HEX_RE.test(value) && value.length % 2 === 0;
@@ -176,5 +185,239 @@ export function buildCirclePQRegistryRegisterTx(
     value: "0x0",
     scheme,
     publicKey: publicKey.toLowerCase() as HexString,
+  };
+}
+
+/** Validates a 20-byte EVM address and returns its 32-byte ABI-encoded word. */
+export function addressWord(address: string, label = "address"): Uint8Array {
+  if (typeof address !== "string" || !ADDRESS_RE.test(address)) {
+    throw new Error(`Invalid EVM address for ${label}`);
+  }
+  const raw = hexToBytes(address, label);
+  const w = new Uint8Array(32);
+  w.set(raw, 12);
+  return w;
+}
+
+/** Reads an unsigned 256-bit big-endian integer from `bytes[offset..offset+32]`. */
+export function readUint256Word(bytes: Uint8Array, offset: number): bigint {
+  if (offset < 0 || offset + 32 > bytes.length) {
+    throw new Error("ABI word out of bounds");
+  }
+  let v = 0n;
+  for (let i = 0; i < 32; i++) {
+    v = (v << 8n) | BigInt(bytes[offset + i]!);
+  }
+  return v;
+}
+
+/** Computes `keccak256(utf8(text))` (identical to Solidity `keccak256(bytes(text))` / `ethers.id(text)`). */
+export function keccak256Utf8(text: string): HexString {
+  return bytesToHex(keccak_256(utf8.encode(text)));
+}
+
+/** Encodes a single-`address` read call (`selector || addressWord(account)`). */
+export function encodeAddressArgCall(selector: HexString, account: HexString): HexString {
+  const sel = hexToBytes(selector, "selector");
+  if (sel.length !== 4) {
+    throw new Error("Function selector must be 4 bytes");
+  }
+  return bytesToHex(concatBytes(sel, addressWord(account, "account")));
+}
+
+/** Encodes `PQRegistry.registrationCount(address)` (`0xec2e67c5`). */
+export function encodeCirclePQRegistrationCountCalldata(account: HexString): HexString {
+  return encodeAddressArgCall(CIRCLE_PQ_REGISTRATION_COUNT_SELECTOR, account);
+}
+
+/** Encodes `PQRegistry.getRegistration(address,uint256)` (`0x209c79d5`). */
+export function encodeCirclePQGetRegistrationCalldata(account: HexString, index: bigint): HexString {
+  return bytesToHex(
+    concatBytes(
+      hexToBytes(CIRCLE_PQ_GET_REGISTRATION_SELECTOR, "selector"),
+      addressWord(account, "account"),
+      uint256Word(index),
+    ),
+  );
+}
+
+/**
+ * Decodes the ABI-encoded `Registration` struct returned by Circle's `PQRegistry.getRegistration(address,uint256)`.
+ */
+export function decodeCirclePQRegistrationReturn(
+  hex: HexString,
+  index: bigint = 0n,
+): CirclePQRegistrationRecord {
+  const bytes = hexToBytes(hex, "registrationReturn");
+  if (bytes.length < 256) {
+    throw new Error("Circle PQRegistry getRegistration return data too short");
+  }
+  const tupleBaseBig = readUint256Word(bytes, 0);
+  if (tupleBaseBig > BigInt(bytes.length - 192)) {
+    throw new Error("Circle PQRegistry tuple offset out of bounds");
+  }
+  const base = Number(tupleBaseBig);
+  const blockNumber = readUint256Word(bytes, base);
+  const timestamp = readUint256Word(bytes, base + 32);
+  const isRevocation = readUint256Word(bytes, base + 64) !== 0n;
+  const fromEOA = readUint256Word(bytes, base + 96) !== 0n;
+  const scheme = bytesToHex(bytes.slice(base + 128, base + 160));
+  const relOffBig = readUint256Word(bytes, base + 160);
+  if (relOffBig > BigInt(bytes.length - base - 32)) {
+    throw new Error("Circle PQRegistry payload offset out of bounds");
+  }
+  const payloadLenPos = base + Number(relOffBig);
+  const payloadLenBig = readUint256Word(bytes, payloadLenPos);
+  if (payloadLenBig > BigInt(bytes.length - payloadLenPos - 32)) {
+    throw new Error("Circle PQRegistry payload length out of bounds");
+  }
+  const payloadStart = payloadLenPos + 32;
+  const payload = bytesToHex(bytes.slice(payloadStart, payloadStart + Number(payloadLenBig)));
+  return {
+    index,
+    blockNumber,
+    timestamp,
+    isRevocation,
+    fromEOA,
+    scheme,
+    payload,
+  };
+}
+
+/**
+ * Computes `keccak256(abi.encode(account, bytes32(publicKey)))` matching
+ * `AchPQKeyRegistry.registerKey()` Proof-of-Possession `payloadHash`.
+ */
+export function computeAchSwapRegisterPayloadHash(
+  account: HexString,
+  publicKey: Uint8Array | HexString,
+): HexString {
+  const pk = typeof publicKey === "string" ? hexToBytes(publicKey, "publicKey") : publicKey;
+  if (pk.length !== SLH_DSA_PUBLIC_KEY_BYTES) {
+    throw new Error(`Invalid publicKey length: expected ${SLH_DSA_PUBLIC_KEY_BYTES}, got ${pk.length}`);
+  }
+  if (pk.every((b) => b === 0)) {
+    throw new Error("Refusing to hash all-zero publicKey");
+  }
+  return bytesToHex(keccak_256(concatBytes(addressWord(account, "account"), pk)));
+}
+
+/**
+ * Computes `keccak256(abi.encode(account, bytes32(publicKey), userPayloadHash))`
+ * matching `AchPQKeyRegistry.computeAttestDigest()` bound payload hash.
+ */
+export function computeAchSwapAttestPayloadHash(
+  account: HexString,
+  publicKey: Uint8Array | HexString,
+  userPayloadHash: HexString,
+): HexString {
+  const pk = typeof publicKey === "string" ? hexToBytes(publicKey, "publicKey") : publicKey;
+  if (pk.length !== SLH_DSA_PUBLIC_KEY_BYTES) {
+    throw new Error(`Invalid publicKey length: expected ${SLH_DSA_PUBLIC_KEY_BYTES}, got ${pk.length}`);
+  }
+  if (typeof userPayloadHash !== "string" || !BYTES32_RE.test(userPayloadHash)) {
+    throw new Error("userPayloadHash must be a 32-byte 0x-prefixed hex string");
+  }
+  return bytesToHex(
+    keccak_256(concatBytes(addressWord(account, "account"), pk, hexToBytes(userPayloadHash, "userPayloadHash"))),
+  );
+}
+
+/**
+ * Encodes `AchPQKeyRegistry.registerKey(bytes publicKey, uint256 deadline, bytes popSignature)` (`0x9c8bcd52`).
+ */
+export function encodeAchSwapRegisterKeyCalldata(
+  publicKey: Uint8Array | HexString,
+  deadline: bigint,
+  popSignature: Uint8Array | HexString,
+): HexString {
+  const pk = typeof publicKey === "string" ? hexToBytes(publicKey, "publicKey") : publicKey;
+  const sig = typeof popSignature === "string" ? hexToBytes(popSignature, "popSignature") : popSignature;
+  if (pk.length !== SLH_DSA_PUBLIC_KEY_BYTES) {
+    throw new Error(`Invalid publicKey length: expected ${SLH_DSA_PUBLIC_KEY_BYTES}, got ${pk.length}`);
+  }
+  if (pk.every((b) => b === 0)) {
+    throw new Error("Refusing to encode all-zero publicKey for AchPQKeyRegistry");
+  }
+  if (sig.length !== SLH_DSA_SIGNATURE_BYTES) {
+    throw new Error(`Invalid popSignature length: expected ${SLH_DSA_SIGNATURE_BYTES}, got ${sig.length}`);
+  }
+
+  const pkPad = padRight32(pk);
+  const sigPad = padRight32(sig);
+  const offPk = 96n;
+  const offSig = offPk + 32n + BigInt(pkPad.length); // 160n
+
+  return bytesToHex(
+    concatBytes(
+      hexToBytes(ACHSWAP_PQ_REGISTER_KEY_SELECTOR, "selector"),
+      uint256Word(offPk),
+      uint256Word(deadline),
+      uint256Word(offSig),
+      uint256Word(BigInt(pk.length)),
+      pkPad,
+      uint256Word(BigInt(sig.length)),
+      sigPad,
+    ),
+  );
+}
+
+/**
+ * Encodes `AchPQKeyRegistry.attest(address account, bytes32 payloadHash, uint256 deadline, bytes pqSignature)` (`0x1e892bf3`).
+ */
+export function encodeAchSwapAttestCalldata(
+  account: HexString,
+  userPayloadHash: HexString,
+  deadline: bigint,
+  pqSignature: Uint8Array | HexString,
+): HexString {
+  if (typeof userPayloadHash !== "string" || !BYTES32_RE.test(userPayloadHash)) {
+    throw new Error("userPayloadHash must be a 32-byte 0x-prefixed hex string");
+  }
+  const sig = typeof pqSignature === "string" ? hexToBytes(pqSignature, "pqSignature") : pqSignature;
+  if (sig.length !== SLH_DSA_SIGNATURE_BYTES) {
+    throw new Error(`Invalid pqSignature length: expected ${SLH_DSA_SIGNATURE_BYTES}, got ${sig.length}`);
+  }
+
+  const sigPad = padRight32(sig);
+  return bytesToHex(
+    concatBytes(
+      hexToBytes(ACHSWAP_PQ_ATTEST_SELECTOR, "selector"),
+      addressWord(account, "account"),
+      hexToBytes(userPayloadHash, "userPayloadHash"),
+      uint256Word(deadline),
+      uint256Word(128n),
+      uint256Word(BigInt(sig.length)),
+      sigPad,
+    ),
+  );
+}
+
+/** Builds a ready-to-send EVM transaction targeting AchSwap's `AchPQKeyRegistry.registerKey`. */
+export function buildAchSwapRegisterKeyTx(
+  publicKey: HexString,
+  deadline: bigint,
+  popSignature: HexString,
+  options: { registry?: HexString } = {},
+): { readonly to: HexString; readonly data: HexString; readonly value: "0x0" } {
+  return {
+    to: options.registry ?? ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET,
+    data: encodeAchSwapRegisterKeyCalldata(publicKey, deadline, popSignature),
+    value: "0x0",
+  };
+}
+
+/** Builds a ready-to-send EVM transaction targeting AchSwap's `AchPQKeyRegistry.attest`. */
+export function buildAchSwapAttestTx(
+  account: HexString,
+  userPayloadHash: HexString,
+  deadline: bigint,
+  pqSignature: HexString,
+  options: { registry?: HexString } = {},
+): { readonly to: HexString; readonly data: HexString; readonly value: "0x0" } {
+  return {
+    to: options.registry ?? ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET,
+    data: encodeAchSwapAttestCalldata(account, userPayloadHash, deadline, pqSignature),
+    value: "0x0",
   };
 }

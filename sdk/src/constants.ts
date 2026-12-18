@@ -25,10 +25,19 @@ export const CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S =
   "0x0000000000000000000000000000000000000000020000000000000000010001" as const;
 export const CIRCLE_PQ_REGISTER_SELECTOR = "0x2a28e5a3" as const;
 export const CIRCLE_PQ_REVOKE_SELECTOR = "0xb6549f75" as const;
+export const CIRCLE_PQ_REGISTRATION_COUNT_SELECTOR = "0xec2e67c5" as const;
+export const CIRCLE_PQ_GET_REGISTRATION_SELECTOR = "0x209c79d5" as const;
 
 /** AchSwap's separate Arc-native precompile verification sandbox (distinct from Circle's PQRegistry). */
 export const ACHSWAP_PQ_KEY_REGISTRY_ARC_MAINNET =
   "0xd3603c7C55352bc18081AEeD5bDA11E5b869b5cf" as const;
+export const ACHSWAP_PQ_ACTIVE_KEY_SELECTOR = "0x228a4fed" as const;
+export const ACHSWAP_PQ_KEY_EPOCH_SELECTOR = "0x81f5a3e8" as const;
+export const ACHSWAP_PQ_NONCES_SELECTOR = "0x7ecebe00" as const;
+export const ACHSWAP_PQ_REGISTER_KEY_SELECTOR = "0x9c8bcd52" as const;
+export const ACHSWAP_PQ_ATTEST_SELECTOR = "0x1e892bf3" as const;
+export const ACHSWAP_PQ_PURPOSE_REGISTER_POP = "ACH_PQ_KEY_REGISTER_POP" as const;
+export const ACHSWAP_PQ_PURPOSE_ATTEST = "ACH_PQ_ATTESTATION" as const;
 
 export const ARC_PQ_ALGORITHM_ID = "SLH-DSA-SHA2-128s" as const;
 export const ARC_PQ_FRAMING = "fips205-pure-empty-context" as const;

@@ -43,10 +43,24 @@ import {
 
 const STORAGE_VAULT_BLOB = "arc_pq_vault_v1";
 const STORAGE_PERMISSIONS = "arc_pq_permissions_v1";
+const STORAGE_UI_PREFS = "arc_pq_ui_prefs_v1";
 const SESSION_UNLOCKED_VAULT = "arc_pq_session_vault_v1";
 const SESSION_DERIVED_KEY = "arc_pq_session_dkey_v1";
 const SESSION_PENDING_REQS = "arc_pq_session_pending_v1";
 const IDLE_LOCK_ALARM = "arc_pq_idle_lock";
+
+interface UiPrefs {
+  readonly registryTarget: "arc" | "achswap";
+  readonly evmAddress: string;
+}
+
+const DEFAULT_UI_PREFS: UiPrefs = {
+  registryTarget: "arc",
+  evmAddress: "",
+};
+
+const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const DIGEST_32B_RE = /^0x[0-9a-fA-F]{64}$/;
 
 interface OriginPermission {
   readonly origin: string;
@@ -203,6 +217,39 @@ async function hasInitializedVault(): Promise<boolean> {
 async function getPermittedOrigins(): Promise<Record<string, OriginPermission>> {
   const data = await chrome.storage.local.get(STORAGE_PERMISSIONS);
   return (data[STORAGE_PERMISSIONS] as Record<string, OriginPermission> | undefined) ?? {};
+}
+
+async function getUiPrefs(): Promise<UiPrefs> {
+  const data = await chrome.storage.local.get(STORAGE_UI_PREFS);
+  const raw = data[STORAGE_UI_PREFS] as Partial<UiPrefs> | undefined;
+  const registryTarget = raw?.registryTarget === "achswap" ? "achswap" : "arc";
+  const evmAddress =
+    typeof raw?.evmAddress === "string" && EVM_ADDRESS_RE.test(raw.evmAddress)
+      ? raw.evmAddress
+      : "";
+  return { registryTarget, evmAddress };
+}
+
+async function saveUiPrefs(patch: Partial<UiPrefs>): Promise<UiPrefs> {
+  const cur = await getUiPrefs();
+  const registryTarget =
+    patch.registryTarget === "achswap" || patch.registryTarget === "arc"
+      ? patch.registryTarget
+      : cur.registryTarget;
+  let evmAddress = cur.evmAddress;
+  if (typeof patch.evmAddress === "string") {
+    const trimmed = patch.evmAddress.trim();
+    if (trimmed === "") {
+      evmAddress = "";
+    } else if (EVM_ADDRESS_RE.test(trimmed)) {
+      evmAddress = trimmed;
+    } else {
+      throw new Error("Invalid EVM address format (expected 0x followed by 40 hex chars)");
+    }
+  }
+  const next: UiPrefs = { registryTarget, evmAddress };
+  await chrome.storage.local.set({ [STORAGE_UI_PREFS]: next });
+  return next;
 }
 
 async function grantOrigin(origin: string): Promise<void> {
@@ -435,6 +482,7 @@ function isTrustedUiSender(sender: chrome.runtime.MessageSender): boolean {
 async function buildUiState() {
   const blob = await getVaultBlob();
   const perms = await getPermittedOrigins();
+  const uiPrefs = await getUiPrefs();
   const pending = registry.list();
   return {
     hasVault: Boolean(blob),
@@ -442,6 +490,7 @@ async function buildUiState() {
     activeKeyId: cachedVault?.activeKeyId ?? null,
     accounts: cachedVault ? cachedVault.keys.map(toPublicAccount) : [],
     settings: cachedVault?.settings ?? { idleLockMinutes: 15, developerMode: false },
+    uiPrefs,
     permissions: Object.values(perms),
     pendingRequests: pending,
   };
@@ -525,7 +574,7 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     vaultGeneration++;
     await lockVault("Vault reset");
     await closeOffscreenDocumentSafely();
-    await chrome.storage.local.remove([STORAGE_VAULT_BLOB, STORAGE_PERMISSIONS]);
+    await chrome.storage.local.remove([STORAGE_VAULT_BLOB, STORAGE_PERMISSIONS, STORAGE_UI_PREFS]);
     return buildUiState();
   }
 
@@ -729,6 +778,60 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
       signDurationMs: signed.durationMs,
       localVerify,
       liveVerify,
+    };
+  }
+
+  if (action === "SET_UI_PREFS") {
+    await saveUiPrefs({
+      ...(cmd.registryTarget === "arc" || cmd.registryTarget === "achswap"
+        ? { registryTarget: cmd.registryTarget }
+        : {}),
+      ...(typeof cmd.evmAddress === "string" ? { evmAddress: cmd.evmAddress } : {}),
+    });
+    return buildUiState();
+  }
+
+  if (action === "SIGN_REGISTRY_DIGEST") {
+    const startGen = vaultGeneration;
+    const keyId = String(cmd.keyId || cachedVault.activeKeyId || "");
+    const keyRec = cachedVault.keys.find((k) => k.keyId === keyId);
+    if (!keyRec) throw new Error("No active key selected");
+    if (keyRec.isDevTestKey) {
+      throw new Error("Refusing to sign a mainnet registry transaction with a deterministic DEV TEST KEY");
+    }
+    const digestHex = String(cmd.digestHex || "");
+    if (!DIGEST_32B_RE.test(digestHex)) {
+      throw new Error("digestHex must be a 32-byte 0x-prefixed hex digest");
+    }
+
+    const signed = await callCryptoWorker<{ signatureHex: HexString; durationMs: number }>({
+      op: "sign",
+      secretKeyHex: keyRec.secretKeyHex,
+      messageHex: digestHex,
+      hedging: "hedged",
+    });
+
+    if (vaultGeneration !== startGen || !cachedVault) {
+      throw new Error("Vault locked while signing registry digest");
+    }
+
+    const localVerify = await callCryptoWorker<{ valid: boolean; durationMs: number }>({
+      op: "verify",
+      publicKeyHex: keyRec.publicKeyHex,
+      messageHex: digestHex,
+      signatureHex: signed.signatureHex,
+    });
+
+    if (!localVerify.valid) {
+      throw new Error("Local SLH-DSA-SHA2-128s self-verification failed");
+    }
+
+    return {
+      publicKey: keyRec.publicKeyHex,
+      digestHex: digestHex.toLowerCase() as HexString,
+      signatureHex: signed.signatureHex,
+      signDurationMs: signed.durationMs,
+      localVerifyMs: localVerify.durationMs,
     };
   }
 

@@ -113,3 +113,41 @@ export interface ArcPQPrecompileVerifyResult {
   readonly returnHex?: HexString;
   readonly revertReason?: string;
 }
+
+export type ArcPQRegistryTarget = "arc" | "achswap";
+
+export interface CirclePQRegistrationRecord {
+  readonly index: bigint;
+  readonly blockNumber: bigint;
+  readonly timestamp: bigint;
+  readonly isRevocation: boolean;
+  readonly fromEOA: boolean;
+  readonly scheme: HexString;
+  readonly payload: HexString;
+}
+
+export interface CirclePQRegistryStatus {
+  readonly registry: HexString;
+  readonly account: HexString;
+  readonly count: bigint;
+  readonly latest: CirclePQRegistrationRecord | null;
+}
+
+export interface AchSwapPQRegistryStatus {
+  readonly registry: HexString;
+  readonly account: HexString;
+  readonly activeKey: HexString | null;
+  readonly registered: boolean;
+  readonly tombstoned: boolean;
+  readonly keyEpoch: bigint;
+  readonly nonce: bigint;
+}
+
+export interface ArcRpcSimulationResult {
+  readonly ok: boolean;
+  readonly to: HexString;
+  readonly dataBytes: number;
+  readonly returnHex?: HexString;
+  readonly estimatedGas?: bigint;
+  readonly error?: string;
+}
