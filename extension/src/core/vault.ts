@@ -2,24 +2,29 @@
  * Authenticated encrypted vault for Arc PQ Signer (MV3 Extension).
  *
  * Cryptography:
- *   - KDF:    PBKDF2-SHA-256, 600,000 iterations, 16-byte CSPRNG salt
- *   - Cipher: AES-256-GCM, 12-byte CSPRNG IV per write, versioned AAD
- *   - Keys:   NIST FIPS 205 SLH-DSA-SHA2-128s (32 B pk, 64 B sk)
+ *   - Primary KDF:  PBKDF2-SHA-256, 600,000 iterations, 16-byte CSPRNG salt
+ *   - Passkey Wrap: Optional WebAuthn PRF 32-byte output -> HKDF-SHA-256 -> AES-256-GCM
+ *                   wrapping of the vault's 32-byte encryption key (passphrase always
+ *                   remains active as recovery fallback)
+ *   - Cipher:       AES-256-GCM, 12-byte CSPRNG IV per write, versioned AAD
+ *   - Algorithms:   NIST FIPS 205 SLH-DSA-SHA2-128s (live on Arc Mainnet 0x1800...0004)
+ *                   + experimental off-chain FIPS 204 ML-DSA-65 / ML-DSA-87 agility
  *
  * Honest limitation: JavaScript engines cannot guarantee physical memory
  * erasure after GC copies. `zeroizeBytes()` overwrites Uint8Array buffers
  * immediately as best-effort hygiene.
  */
 
+import { ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { slh_dsa_sha2_128s } from "@noble/post-quantum/slh-dsa.js";
 import {
-  SLH_DSA_PUBLIC_KEY_BYTES,
-  SLH_DSA_SECRET_KEY_BYTES,
-  SLH_DSA_SEED_BYTES,
   bytesToHex,
+  getPQAlgorithmSpec,
   hexToBytes,
+  isPQAlgorithmId,
   type ArcPQAccount,
   type HexString,
+  type PQAlgorithmId,
 } from "../../../sdk/src/index.js";
 
 export const VAULT_VERSION = 1 as const;
@@ -27,15 +32,18 @@ export const VAULT_PBKDF2_ITERATIONS = 600_000 as const;
 export const VAULT_SALT_BYTES = 16 as const;
 export const VAULT_IV_BYTES = 12 as const;
 export const MIN_PASSPHRASE_LENGTH = 10 as const;
+export const PASSKEY_WRAP_VERSION = 1 as const;
 
 const VAULT_AAD = new TextEncoder().encode("arc-pq-signer-vault-v1");
+const PASSKEY_WRAP_AAD = new TextEncoder().encode("arc-pq-signer-prf-wrap-v1");
+const PASSKEY_HKDF_INFO = new TextEncoder().encode("arc-pq-signer-webauthn-prf-v1");
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
 
 export interface VaultKeyRecord {
   readonly keyId: string;
   readonly label: string;
-  readonly algorithm: "SLH-DSA-SHA2-128s";
+  readonly algorithm: PQAlgorithmId;
   readonly publicKeyHex: HexString;
   readonly secretKeyHex: HexString;
   readonly isDevTestKey: boolean;
@@ -68,6 +76,17 @@ export interface EncryptedVaultBlob {
   };
   readonly ciphertextB64: string;
   readonly updatedAt: string;
+}
+
+export interface PasskeyWrappedVaultKey {
+  readonly version: typeof PASSKEY_WRAP_VERSION;
+  readonly credentialIdB64: string;
+  readonly prfSaltB64: string;
+  readonly hkdfSaltB64: string;
+  readonly ivB64: string;
+  readonly wrappedKeyB64: string;
+  readonly createdAt: string;
+  readonly label: string;
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -103,14 +122,32 @@ export function generateKeyId(): string {
   return `pqk_${bytesToHex(randomBytes(8)).slice(2)}`;
 }
 
-export function toPublicAccount(record: VaultKeyRecord): ArcPQAccount {
+function getNobleSigner(algorithm: PQAlgorithmId) {
+  if (algorithm === "SLH-DSA-SHA2-128s") return slh_dsa_sha2_128s;
+  if (algorithm === "ML-DSA-65") return ml_dsa65;
+  if (algorithm === "ML-DSA-87") return ml_dsa87;
+  throw new Error(`Unsupported algorithm: ${String(algorithm)}`);
+}
+
+export function normalizeVaultKeyRecord(raw: VaultKeyRecord): VaultKeyRecord {
+  const algorithm: PQAlgorithmId = isPQAlgorithmId(raw.algorithm)
+    ? raw.algorithm
+    : "SLH-DSA-SHA2-128s";
   return {
-    keyId: record.keyId,
-    label: record.label,
-    algorithm: record.algorithm,
-    publicKey: record.publicKeyHex,
-    isDevTestKey: record.isDevTestKey,
-    createdAt: record.createdAt,
+    ...raw,
+    algorithm,
+  };
+}
+
+export function toPublicAccount(record: VaultKeyRecord): ArcPQAccount {
+  const normalized = normalizeVaultKeyRecord(record);
+  return {
+    keyId: normalized.keyId,
+    label: normalized.label,
+    algorithm: normalized.algorithm,
+    publicKey: normalized.publicKeyHex,
+    isDevTestKey: normalized.isDevTestKey,
+    createdAt: normalized.createdAt,
   };
 }
 
@@ -181,6 +218,118 @@ export async function exportDerivedKeyBytes(
   return new Uint8Array(raw);
 }
 
+async function derivePasskeyWrappingKey(
+  prfOutputBytes: Uint8Array,
+  hkdfSalt: Uint8Array,
+): Promise<CryptoKey> {
+  if (prfOutputBytes.length !== 32) {
+    throw new Error("WebAuthn PRF output must be exactly 32 bytes");
+  }
+  if (hkdfSalt.length !== 32) {
+    throw new Error("Invalid passkey HKDF salt length");
+  }
+  const ikm = await globalThis.crypto.subtle.importKey(
+    "raw",
+    prfOutputBytes as BufferSource,
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  return globalThis.crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: hkdfSalt as BufferSource,
+      info: PASSKEY_HKDF_INFO as BufferSource,
+    },
+    ikm,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+/**
+ * Wraps the vault's 32-byte AES-256-GCM encryption key using a 32-byte
+ * WebAuthn PRF secret derived via HKDF-SHA-256 + AES-256-GCM.
+ */
+export async function wrapVaultKeyWithPrf(params: {
+  vaultRawKeyBytes: Uint8Array;
+  prfOutputBytes: Uint8Array;
+  credentialIdB64: string;
+  prfSaltB64: string;
+  label?: string;
+}): Promise<PasskeyWrappedVaultKey> {
+  if (params.vaultRawKeyBytes.length !== 32) {
+    throw new Error("Invalid vault raw key length");
+  }
+  if (!params.credentialIdB64 || !params.prfSaltB64) {
+    throw new Error("Missing passkey credential metadata");
+  }
+  const hkdfSalt = randomBytes(32);
+  const iv = randomBytes(VAULT_IV_BYTES);
+  const wrapKey = await derivePasskeyWrappingKey(params.prfOutputBytes, hkdfSalt);
+  const wrapped = await globalThis.crypto.subtle.encrypt(
+    {
+      name: "AES-GCM",
+      iv: iv as BufferSource,
+      additionalData: PASSKEY_WRAP_AAD as BufferSource,
+    },
+    wrapKey,
+    params.vaultRawKeyBytes as BufferSource,
+  );
+  return {
+    version: PASSKEY_WRAP_VERSION,
+    credentialIdB64: params.credentialIdB64,
+    prfSaltB64: params.prfSaltB64,
+    hkdfSaltB64: toBase64(hkdfSalt),
+    ivB64: toBase64(iv),
+    wrappedKeyB64: toBase64(new Uint8Array(wrapped)),
+    createdAt: new Date().toISOString(),
+    label: (params.label || "Device Passkey").trim().slice(0, 48) || "Device Passkey",
+  };
+}
+
+/**
+ * Unwraps the vault's 32-byte AES-256-GCM encryption key from a stored
+ * WebAuthn PRF envelope. Throws on wrong authenticator secret or tampering.
+ */
+export async function unwrapVaultKeyWithPrf(
+  envelope: PasskeyWrappedVaultKey,
+  prfOutputBytes: Uint8Array,
+): Promise<Uint8Array> {
+  if (!envelope || envelope.version !== PASSKEY_WRAP_VERSION) {
+    throw new Error("Unsupported passkey wrap format version");
+  }
+  const hkdfSalt = fromBase64(envelope.hkdfSaltB64);
+  const iv = fromBase64(envelope.ivB64);
+  if (iv.length !== VAULT_IV_BYTES) {
+    throw new Error("Invalid passkey wrap IV length");
+  }
+  const wrapped = fromBase64(envelope.wrappedKeyB64);
+  const wrapKey = await derivePasskeyWrappingKey(prfOutputBytes, hkdfSalt);
+  let rawBuf: ArrayBuffer;
+  try {
+    rawBuf = await globalThis.crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: iv as BufferSource,
+        additionalData: PASSKEY_WRAP_AAD as BufferSource,
+      },
+      wrapKey,
+      wrapped as BufferSource,
+    );
+  } catch {
+    throw new Error("Passkey authentication failed or wrapped vault key is corrupted");
+  }
+  const out = new Uint8Array(rawBuf);
+  if (out.length !== 32) {
+    zeroizeBytes(out);
+    throw new Error("Corrupted unwrapped vault key length");
+  }
+  return out;
+}
+
 export async function encryptVaultWithRawKey(
   plaintext: VaultPlaintext,
   rawKeyBytes: Uint8Array,
@@ -229,9 +378,9 @@ export async function encryptVaultWithRawKey(
   }
 }
 
-export async function decryptVaultWithKeyExport(
+export async function decryptVaultWithRawKey(
   blob: EncryptedVaultBlob,
-  passphrase: string,
+  rawKeyBytes: Uint8Array,
 ): Promise<{ plaintext: VaultPlaintext; rawKeyBytes: Uint8Array; salt: Uint8Array; iterations: number }> {
   if (!blob || blob.version !== VAULT_VERSION) {
     throw new Error("Unsupported vault format version");
@@ -242,13 +391,15 @@ export async function decryptVaultWithKeyExport(
   if (blob.cipher?.name !== "AES-GCM") {
     throw new Error("Unsupported vault cipher");
   }
+  if (rawKeyBytes.length !== 32) {
+    throw new Error("Invalid derived key length");
+  }
   const salt = fromBase64(blob.kdf.saltB64);
   const iv = fromBase64(blob.cipher.ivB64);
   if (iv.length !== VAULT_IV_BYTES) {
     throw new Error("Invalid vault IV length");
   }
   const ciphertext = fromBase64(blob.ciphertextB64);
-  const rawKeyBytes = await exportDerivedKeyBytes(passphrase, salt, blob.kdf.iterations);
   const key = await globalThis.crypto.subtle.importKey(
     "raw",
     rawKeyBytes as BufferSource,
@@ -269,7 +420,6 @@ export async function decryptVaultWithKeyExport(
       ciphertext as BufferSource,
     );
   } catch {
-    zeroizeBytes(rawKeyBytes);
     throw new Error("Invalid passphrase or corrupted vault ciphertext");
   }
 
@@ -277,12 +427,35 @@ export async function decryptVaultWithKeyExport(
   try {
     const parsed = JSON.parse(utf8Dec.decode(plainBytes)) as VaultPlaintext;
     if (parsed.version !== VAULT_VERSION || !Array.isArray(parsed.keys)) {
-      zeroizeBytes(rawKeyBytes);
       throw new Error("Corrupted vault payload");
     }
-    return { plaintext: parsed, rawKeyBytes, salt, iterations: blob.kdf.iterations };
+    const normalized: VaultPlaintext = {
+      ...parsed,
+      keys: parsed.keys.map(normalizeVaultKeyRecord),
+    };
+    return { plaintext: normalized, rawKeyBytes, salt, iterations: blob.kdf.iterations };
   } finally {
     zeroizeBytes(plainBytes);
+  }
+}
+
+export async function decryptVaultWithKeyExport(
+  blob: EncryptedVaultBlob,
+  passphrase: string,
+): Promise<{ plaintext: VaultPlaintext; rawKeyBytes: Uint8Array; salt: Uint8Array; iterations: number }> {
+  if (!blob || blob.version !== VAULT_VERSION) {
+    throw new Error("Unsupported vault format version");
+  }
+  if (blob.kdf?.name !== "PBKDF2" || blob.kdf?.hash !== "SHA-256") {
+    throw new Error("Unsupported vault KDF");
+  }
+  const salt = fromBase64(blob.kdf.saltB64);
+  const rawKeyBytes = await exportDerivedKeyBytes(passphrase, salt, blob.kdf.iterations);
+  try {
+    return await decryptVaultWithRawKey(blob, rawKeyBytes);
+  } catch (err) {
+    zeroizeBytes(rawKeyBytes);
+    throw err;
   }
 }
 
@@ -311,24 +484,27 @@ export async function decryptVault(
 
 export function createKeyRecordFromRaw(params: {
   label: string;
+  algorithm?: PQAlgorithmId;
   publicKey: Uint8Array;
   secretKey: Uint8Array;
   isDevTestKey: boolean;
 }): VaultKeyRecord {
+  const algorithm: PQAlgorithmId = params.algorithm ?? "SLH-DSA-SHA2-128s";
+  const spec = getPQAlgorithmSpec(algorithm);
   const trimmed = params.label.trim().slice(0, 48);
   if (!trimmed) {
     throw new Error("Key label cannot be empty");
   }
-  if (params.publicKey.length !== SLH_DSA_PUBLIC_KEY_BYTES) {
-    throw new Error("Invalid SLH-DSA public key length");
+  if (params.publicKey.length !== spec.publicKeyBytes) {
+    throw new Error(`Invalid ${algorithm} public key length (expected ${spec.publicKeyBytes} bytes)`);
   }
-  if (params.secretKey.length !== SLH_DSA_SECRET_KEY_BYTES) {
-    throw new Error("Invalid SLH-DSA secret key length");
+  if (params.secretKey.length !== spec.secretKeyBytes) {
+    throw new Error(`Invalid ${algorithm} secret key length (expected ${spec.secretKeyBytes} bytes)`);
   }
   return {
     keyId: generateKeyId(),
     label: trimmed,
-    algorithm: "SLH-DSA-SHA2-128s",
+    algorithm,
     publicKeyHex: bytesToHex(params.publicKey),
     secretKeyHex: bytesToHex(params.secretKey),
     isDevTestKey: params.isDevTestKey,
@@ -336,11 +512,16 @@ export function createKeyRecordFromRaw(params: {
   };
 }
 
-export function generateRandomKeyRecord(label: string): VaultKeyRecord {
-  const { publicKey, secretKey } = slh_dsa_sha2_128s.keygen();
+export function generateRandomKeyRecord(
+  label: string,
+  algorithm: PQAlgorithmId = "SLH-DSA-SHA2-128s",
+): VaultKeyRecord {
+  const signer = getNobleSigner(algorithm);
+  const { publicKey, secretKey } = signer.keygen();
   try {
     return createKeyRecordFromRaw({
       label,
+      algorithm,
       publicKey,
       secretKey,
       isDevTestKey: false,
@@ -350,15 +531,24 @@ export function generateRandomKeyRecord(label: string): VaultKeyRecord {
   }
 }
 
-export function deriveDevTestKeyRecord(label: string, seed48Hex: string): VaultKeyRecord {
-  const seed = hexToBytes(seed48Hex, "devSeed48");
-  if (seed.length !== SLH_DSA_SEED_BYTES) {
-    throw new Error(`Developer test seed must be exactly ${SLH_DSA_SEED_BYTES} bytes (96 hex chars)`);
+export function deriveDevTestKeyRecord(
+  label: string,
+  seedHex: string,
+  algorithm: PQAlgorithmId = "SLH-DSA-SHA2-128s",
+): VaultKeyRecord {
+  const spec = getPQAlgorithmSpec(algorithm);
+  const seed = hexToBytes(seedHex, "devSeed");
+  if (seed.length !== spec.seedBytes) {
+    throw new Error(
+      `Developer test seed for ${algorithm} must be exactly ${spec.seedBytes} bytes (${spec.seedBytes * 2} hex chars)`,
+    );
   }
-  const { publicKey, secretKey } = slh_dsa_sha2_128s.keygen(seed);
+  const signer = getNobleSigner(algorithm);
+  const { publicKey, secretKey } = signer.keygen(seed);
   try {
     return createKeyRecordFromRaw({
       label,
+      algorithm,
       publicKey,
       secretKey,
       isDevTestKey: true,
@@ -373,15 +563,18 @@ export function signWithSecretKeyHex(
   secretKeyHex: HexString,
   message: Uint8Array,
   hedging: "hedged" | "deterministic" = "hedged",
+  algorithm: PQAlgorithmId = "SLH-DSA-SHA2-128s",
 ): Uint8Array {
+  const spec = getPQAlgorithmSpec(algorithm);
+  const signer = getNobleSigner(algorithm);
   const sk = hexToBytes(secretKeyHex, "secretKey");
   try {
-    if (sk.length !== SLH_DSA_SECRET_KEY_BYTES) {
-      throw new Error("Corrupted secret key length in vault");
+    if (sk.length !== spec.secretKeyBytes) {
+      throw new Error(`Corrupted ${algorithm} secret key length in vault`);
     }
     return hedging === "deterministic"
-      ? slh_dsa_sha2_128s.sign(message, sk, { extraEntropy: false })
-      : slh_dsa_sha2_128s.sign(message, sk);
+      ? signer.sign(message, sk, { extraEntropy: false })
+      : signer.sign(message, sk);
   } finally {
     zeroizeBytes(sk);
   }

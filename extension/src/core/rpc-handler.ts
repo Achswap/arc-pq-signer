@@ -11,18 +11,14 @@
  */
 
 import {
-  ARC_MAINNET_CHAIN_ID,
-  ARC_PQ_ALGORITHM_ID,
   ARC_PQ_ERROR_CODES,
-  ARC_PQ_PRECOMPILE_ADDRESS,
   ARC_PQ_SPEC_VERSION,
-  ARC_PQ_VERIFY_SELECTOR,
-  ARC_PQ_VERIFY_SIGNATURE,
-  SLH_DSA_PUBLIC_KEY_BYTES,
-  SLH_DSA_SIGNATURE_BYTES,
+  ARC_PQ_SUPPORTED_SPEC_VERSIONS,
   computeArcPQDigestV1,
+  computeEip712Digest,
   hexToBytes,
   isHexString,
+  listPQAlgorithmSpecs,
   type ArcPQAccount,
   type ArcPQCapabilities,
   type HexString,
@@ -46,6 +42,7 @@ export const MAX_HUMAN_SUMMARY_CHARS = 280;
 const INTERACTIVE_METHODS = new Set([
   "arc_pq_connect",
   "arc_pq_signStructured",
+  "arc_pq_signTypedData_v4",
   "arc_pq_signRaw",
 ]);
 
@@ -145,30 +142,26 @@ function resolveSigningKey(
 export function buildCapabilities(developerModeEnabled: boolean): ArcPQCapabilities {
   return {
     specVersion: ARC_PQ_SPEC_VERSION,
+    supportedSpecVersions: [...ARC_PQ_SUPPORTED_SPEC_VERSIONS],
     signerName: "Arc PQ Signer",
-    signerVersion: "0.1.0",
+    signerVersion: "0.2.0",
     experimental: true,
-    algorithms: [
-      {
-        id: ARC_PQ_ALGORITHM_ID,
-        fips: "FIPS-205",
-        mode: "pure-empty-context",
-        publicKeyBytes: SLH_DSA_PUBLIC_KEY_BYTES,
-        signatureBytes: SLH_DSA_SIGNATURE_BYTES,
-        precompile: {
-          chainId: ARC_MAINNET_CHAIN_ID,
-          address: ARC_PQ_PRECOMPILE_ADDRESS,
-          selector: ARC_PQ_VERIFY_SELECTOR,
-          signature: ARC_PQ_VERIFY_SIGNATURE,
-        },
-      },
-    ],
+    algorithms: listPQAlgorithmSpecs().map((spec) => ({
+      id: spec.id,
+      fips: spec.fips,
+      mode: spec.mode,
+      publicKeyBytes: spec.publicKeyBytes,
+      signatureBytes: spec.signatureBytes,
+      onChainStatus: spec.onChainStatus,
+      precompile: spec.precompile,
+    })),
     methods: [
       "arc_pq_getCapabilities",
       "arc_pq_connect",
       "arc_pq_disconnect",
       "arc_pq_getAccounts",
       "arc_pq_signStructured",
+      "arc_pq_signTypedData_v4",
       "arc_pq_signRaw",
     ],
     developerModeEnabled,
@@ -226,10 +219,10 @@ export async function handlePageRpcRequest(args: {
       typeof first?.requestedSpecVersion === "string"
         ? first.requestedSpecVersion
         : ARC_PQ_SPEC_VERSION;
-    if (requestedSpecVersion !== ARC_PQ_SPEC_VERSION) {
+    if (!(ARC_PQ_SUPPORTED_SPEC_VERSIONS as readonly string[]).includes(requestedSpecVersion)) {
       throw new ArcPQRpcError(
         ARC_PQ_ERROR_CODES.UNSUPPORTED_METHOD,
-        `Unsupported spec version: ${requestedSpecVersion} (supported: ${ARC_PQ_SPEC_VERSION})`,
+        `Unsupported spec version: ${requestedSpecVersion} (supported: ${ARC_PQ_SUPPORTED_SPEC_VERSIONS.join(", ")})`,
       );
     }
 
@@ -250,7 +243,11 @@ export async function handlePageRpcRequest(args: {
     });
   }
 
-  if (method === "arc_pq_signStructured" || method === "arc_pq_signRaw") {
+  if (
+    method === "arc_pq_signStructured" ||
+    method === "arc_pq_signTypedData_v4" ||
+    method === "arc_pq_signRaw"
+  ) {
     const perms = await host.getPermittedOrigins();
     if (!perms[trusted.origin]) {
       throw new ArcPQRpcError(
@@ -291,6 +288,7 @@ export async function handlePageRpcRequest(args: {
         payload: {
           kind: "signStructured",
           keyId: keyRecord.keyId,
+          algorithm: keyRecord.algorithm,
           publicKey: keyRecord.publicKeyHex,
           isDevTestKey: keyRecord.isDevTestKey,
           structured: {
@@ -306,6 +304,43 @@ export async function handlePageRpcRequest(args: {
               : {}),
           },
           computedDigestHex: computed.digestHex,
+          untrustedHumanSummary,
+          hedging,
+        },
+        registry,
+        host,
+        now,
+      });
+    }
+
+    if (method === "arc_pq_signTypedData_v4") {
+      let computed: ReturnType<typeof computeEip712Digest>;
+      try {
+        computed = computeEip712Digest(first.typedData as never);
+      } catch (err) {
+        throw new ArcPQRpcError(
+          ARC_PQ_ERROR_CODES.INVALID_PARAMS,
+          err instanceof Error ? err.message : "Invalid EIP-712 typedData payload",
+        );
+      }
+
+      return enqueueInteractiveRequest({
+        internalRequestId,
+        trusted,
+        payload: {
+          kind: "signTypedData",
+          keyId: keyRecord.keyId,
+          algorithm: keyRecord.algorithm,
+          publicKey: keyRecord.publicKeyHex,
+          isDevTestKey: keyRecord.isDevTestKey,
+          primaryType: computed.primaryType,
+          domain: computed.domain,
+          domainSeparatorHex: computed.domainSeparatorHex,
+          structHashHex: computed.structHashHex,
+          computedDigestHex: computed.digestHex,
+          encodedType: computed.encodedType,
+          displayRows: computed.displayRows,
+          displayTruncated: computed.displayTruncated,
           untrustedHumanSummary,
           hedging,
         },
@@ -339,6 +374,7 @@ export async function handlePageRpcRequest(args: {
       payload: {
         kind: "signRaw",
         keyId: keyRecord.keyId,
+        algorithm: keyRecord.algorithm,
         publicKey: keyRecord.publicKeyHex,
         isDevTestKey: keyRecord.isDevTestKey,
         messageHex: first.messageHex.toLowerCase() as HexString,

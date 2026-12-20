@@ -41,7 +41,8 @@ export const ACHSWAP_PQ_PURPOSE_ATTEST = "ACH_PQ_ATTESTATION" as const;
 
 export const ARC_PQ_ALGORITHM_ID = "SLH-DSA-SHA2-128s" as const;
 export const ARC_PQ_FRAMING = "fips205-pure-empty-context" as const;
-export const ARC_PQ_SPEC_VERSION = "0.1.0" as const;
+export const ARC_PQ_SPEC_VERSION = "0.2.0" as const;
+export const ARC_PQ_SUPPORTED_SPEC_VERSIONS = ["0.1.0", "0.2.0"] as const;
 export const ARC_PQ_DOMAIN_STRING = "ARC_PQ_SIGNER_V1" as const;
 
 export const SLH_DSA_PUBLIC_KEY_BYTES = 32 as const;

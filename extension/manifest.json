@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Arc PQ Signer",
   "short_name": "Arc PQ",
-  "version": "0.1.0",
-  "description": "Experimental post-quantum (SLH-DSA-SHA2-128s / FIPS 205) signing companion for the Arc ecosystem — Developed by AchSwap.",
+  "version": "0.2.0",
+  "description": "Post-quantum signing companion for Arc (FIPS 205 SLH-DSA-SHA2-128s, EIP-712 typed data, FIPS 204 ML-DSA agility, passkey PRF unlock) — Developed by AchSwap.",
   "permissions": [
     "storage",
     "alarms",

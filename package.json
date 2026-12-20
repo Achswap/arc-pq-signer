@@ -1,11 +1,14 @@
 {
   "name": "arc-pq-signer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Arc PQ Signer — Developed by AchSwap. An open-source post-quantum (SLH-DSA-SHA2-128s / FIPS 205) signing companion, provider specification, SDK, and test vector suite for the Arc ecosystem.",
+  "description": "Arc PQ Signer — Developed by AchSwap. An open-source post-quantum (FIPS 205 SLH-DSA-SHA2-128s, EIP-712, FIPS 204 ML-DSA agility, WebAuthn PRF, air-gapped CLI) signing companion, provider specification, SDK, and test vector suite for the Arc ecosystem.",
   "license": "MIT",
   "author": "AchSwap",
+  "bin": {
+    "arc-pq-cli": "./cli/arc-pq-cli.mjs"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/Achswap/arc-pq-signer.git"
@@ -17,6 +20,8 @@
     "build:sdk": "tsc -p sdk/tsconfig.json",
     "build:extension": "node scripts/build-extension.mjs",
     "build": "npm run build:sdk && npm run build:extension",
+    "pack:extension": "node scripts/pack-extension.mjs",
+    "cli": "node cli/arc-pq-cli.mjs",
     "check": "tsc -p tsconfig.json --noEmit && tsc -p sdk/tsconfig.json --noEmit",
     "test:vectors": "node test-vectors/verify-vectors.mjs",
     "test:vectors:live": "node test-vectors/verify-vectors.mjs --live",

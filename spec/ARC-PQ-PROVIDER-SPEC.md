@@ -1,6 +1,7 @@
 # Arc PQ Provider Specification (`arc-pq-v1`)
 
-> **Status:** **Experimental Proposal (v0.1.0)** — Published by **AchSwap** under the MIT License.  
+> **Status:** **Experimental Proposal (v0.2.0)** — Published by **AchSwap** under the MIT License.  
+> Backwards-compatible with `v0.1.0` callers (`requestedSpecVersion: "0.1.0"` or `"0.2.0"`).  
 > This document is **NOT** an adopted Ethereum Improvement Proposal (EIP), ERC, W3C standard, or Circle/Arc official specification. Interfaces may change before stabilization.
 
 ---
@@ -58,8 +59,8 @@ To avoid colliding with RainbowKit, Wagmi, MetaMask, Rabby, Coinbase Wallet, or 
            uuid: string,          // RFC 4122 UUIDv4 unique per page-load injection
            name: string,          // e.g. "Arc PQ Signer"
            rdns: string,          // e.g. "app.achswap.arc-pq-signer"
-           specVersion: "0.1.0",
-           algorithms: Object.freeze(["SLH-DSA-SHA2-128s"]),
+           specVersion: "0.2.0",
+           algorithms: Object.freeze(["SLH-DSA-SHA2-128s", "ML-DSA-65", "ML-DSA-87"]),
            experimental: true,
          }),
          provider, // Frozen ArcPQProvider handle
@@ -120,9 +121,9 @@ provider.request<T>({ method: string, params?: unknown }): Promise<T>
 Returns signer capabilities without exposing any public keys or vault state:
 ```json
 {
-  "specVersion": "0.1.0",
+  "specVersion": "0.2.0",
   "signerName": "Arc PQ Signer",
-  "signerVersion": "0.1.0",
+  "signerVersion": "0.2.0",
   "experimental": true,
   "algorithms": [
     {
@@ -131,12 +132,31 @@ Returns signer capabilities without exposing any public keys or vault state:
       "mode": "pure-empty-context",
       "publicKeyBytes": 32,
       "signatureBytes": 7856,
+      "onChainStatus": "live",
       "precompile": {
         "chainId": 5042,
         "address": "0x1800000000000000000000000000000000000004",
         "selector": "0xbf4db8ba",
         "signature": "verifySlhDsaSha2128s(bytes,bytes,bytes)"
       }
+    },
+    {
+      "id": "ML-DSA-65",
+      "fips": "FIPS-204",
+      "mode": "pure-empty-context",
+      "publicKeyBytes": 1952,
+      "signatureBytes": 3309,
+      "onChainStatus": "experimental-offchain",
+      "precompile": null
+    },
+    {
+      "id": "ML-DSA-87",
+      "fips": "FIPS-204",
+      "mode": "pure-empty-context",
+      "publicKeyBytes": 2592,
+      "signatureBytes": 4627,
+      "onChainStatus": "experimental-offchain",
+      "precompile": null
     }
   ],
   "methods": [
@@ -145,6 +165,7 @@ Returns signer capabilities without exposing any public keys or vault state:
     "arc_pq_disconnect",
     "arc_pq_getAccounts",
     "arc_pq_signStructured",
+    "arc_pq_signTypedData_v4",
     "arc_pq_signRaw"
   ],
   "developerModeEnabled": false
@@ -153,15 +174,15 @@ Returns signer capabilities without exposing any public keys or vault state:
 
 ### 5.2 `arc_pq_connect` (Requires Interactive User Approval)
 Requests origin-scoped permission to read the selected PQ public key metadata.
-- **Params:** `[{ requestedSpecVersion?: "0.1.0" }]`
+- **Params:** `[{ requestedSpecVersion?: "0.1.0" | "0.2.0" }]`
 - **Response:** `{ origin: string, accounts: ArcPQAccount[] }`
   where `ArcPQAccount` is:
   ```ts
   {
     keyId: string;           // Local non-secret key identifier
     label: string;           // User-chosen label
-    algorithm: "SLH-DSA-SHA2-128s";
-    publicKey: `0x${string}`;// 32-byte hex (66 chars)
+    algorithm: "SLH-DSA-SHA2-128s" | "ML-DSA-65" | "ML-DSA-87";
+    publicKey: `0x${string}`;// 32B (SLH-DSA), 1,952B (ML-DSA-65), or 2,592B (ML-DSA-87) hex
     isDevTestKey: boolean;   // True if derived from deterministic developer test seed
     createdAt: string;       // ISO 8601
   }
@@ -196,19 +217,45 @@ Signs a canonical `ArcPQDigestV1` computed inside the trusted extension.
 - **Response:**
   ```ts
   {
-    algorithm: "SLH-DSA-SHA2-128s";
-    framing: "fips205-pure-empty-context";
-    publicKey: `0x${string}`;       // 32 bytes
+    algorithm: "SLH-DSA-SHA2-128s" | "ML-DSA-65" | "ML-DSA-87";
+    framing: "fips205-pure-empty-context" | "fips204-pure-empty-context";
+    publicKey: `0x${string}`;       // 32 B / 1,952 B / 2,592 B
     digest: `0x${string}`;          // 32 bytes (computed by extension)
-    signature: `0x${string}`;       // 7,856 bytes
-    calldata: `0x${string}`;        // 8,132 bytes ready for 0x1800...0004
-    precompile: "0x1800000000000000000000000000000000000004";
-    selector: "0xbf4db8ba";
+    signature: `0x${string}`;       // 7,856 B / 3,309 B / 4,627 B
+    calldata: `0x${string}` | null; // 8,132 B for SLH-DSA-SHA2-128s; null for off-chain ML-DSA
+    precompile: "0x1800000000000000000000000000000000000004" | null;
+    selector: "0xbf4db8ba" | null;
     isDevTestKey: boolean;
   }
   ```
 
-### 5.6 `arc_pq_signRaw` (Developer Mode Only · Opaque / Blind Signing)
+### 5.6 `arc_pq_signTypedData_v4` (Always Requires Fresh Interactive Approval)
+Signs a standard **EIP-712** typed structured data payload computed inside the trusted extension (`keccak256(0x1901 || domainSeparator || structHash)`), allowing any EVM/Arc protocol with its own EIP-712 schema to obtain structured post-quantum signatures without a custom adapter or blind signing.
+- **Params:** `[{ publicKey?: "0x...", typedData: Eip712TypedDataInput | string, humanSummary?: string, hedging?: "hedged" | "deterministic" }]`
+- **Security Rules:**
+  - Extension MUST parse, validate, and strictly bound `domain`, `primaryType`, `types`, and `message` (rejecting prototype-pollution keys, cyclic struct graphs, unknown types, out-of-range integer widths, oversized arrays/strings, and control characters).
+  - Extension MUST compute `domainSeparator`, `structHash`, and `digest` locally and display the canonical domain fields, digests, and flattened typed message fields independently in the trusted `chrome-extension://` approval popup.
+  - Any `humanSummary` from the page MUST be visually labeled **UNTRUSTED SITE TEXT**.
+  - Fresh click confirmation is required for every call (no silent signing).
+- **Response:**
+  ```ts
+  {
+    algorithm: "SLH-DSA-SHA2-128s" | "ML-DSA-65" | "ML-DSA-87";
+    framing: "fips205-pure-empty-context" | "fips204-pure-empty-context";
+    publicKey: `0x${string}`;
+    primaryType: string;
+    domainSeparator: `0x${string}`; // 32 bytes
+    structHash: `0x${string}`;      // 32 bytes
+    digest: `0x${string}`;          // 32 bytes = keccak256(0x1901 || domainSeparator || structHash)
+    signature: `0x${string}`;
+    calldata: `0x${string}` | null;
+    precompile: "0x1800000000000000000000000000000000000004" | null;
+    selector: "0xbf4db8ba" | null;
+    isDevTestKey: boolean;
+  }
+  ```
+
+### 5.7 `arc_pq_signRaw` (Developer Mode Only · Opaque / Blind Signing)
 Signs an arbitrary byte payload (`0..4096` bytes) directly with Pure FIPS 205 (`ctx = ""`).
 - **Gating:** MUST be rejected with `-32001` unless **Developer Mode** is explicitly enabled in the extension.
 - **UI Warning:** Approval popup MUST prominently flag **OPAQUE / BLIND SIGNING** and require an explicit checkbox acknowledgement in addition to clicking Approve.

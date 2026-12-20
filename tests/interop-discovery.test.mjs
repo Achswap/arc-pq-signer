@@ -91,7 +91,12 @@ test("G2 Interop: inpage.js announces strictly on arc-pq:* with zero EIP-6963 or
   assert.equal(eip6963Announces.length, 0);
   assert.equal(arcPqAnnounces[0].info.rdns, "app.achswap.arc-pq-signer");
   assert.equal(arcPqAnnounces[0].info.experimental, true);
-  assert.deepEqual([...arcPqAnnounces[0].info.algorithms], ["SLH-DSA-SHA2-128s"]);
+  assert.equal(arcPqAnnounces[0].info.specVersion, "0.2.0");
+  assert.deepEqual([...arcPqAnnounces[0].info.algorithms], [
+    "SLH-DSA-SHA2-128s",
+    "ML-DSA-65",
+    "ML-DSA-87",
+  ]);
   assert.equal(Object.isFrozen(arcPqAnnounces[0].info), true);
   assert.equal(Object.isFrozen(arcPqAnnounces[0].provider), true);
 

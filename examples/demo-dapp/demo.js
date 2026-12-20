@@ -167,7 +167,7 @@ if (typeof window !== "undefined") {
   document.getElementById("btn-connect")?.addEventListener("click", async () => {
     if (!provider) return log("Error", "Discover provider first");
     try {
-      const res = await provider.request({ method: "arc_pq_connect", params: [{ requestedSpecVersion: "0.1.0" }] });
+      const res = await provider.request({ method: "arc_pq_connect", params: [{ requestedSpecVersion: "0.2.0" }] });
       connectedAccounts = Array.isArray(res?.accounts) ? res.accounts : [];
       log("Connected", res);
     } catch (err) {
@@ -200,15 +200,76 @@ if (typeof window !== "undefined") {
       log("Signed (7,856-byte SLH-DSA-SHA2-128s)", {
         ...res,
         signature: `${res.signature.slice(0, 34)}... (${(res.signature.length - 2) / 2} bytes)`,
-        calldata: `${res.calldata.slice(0, 34)}... (${(res.calldata.length - 2) / 2} bytes)`,
+        calldata: res.calldata ? `${res.calldata.slice(0, 34)}... (${(res.calldata.length - 2) / 2} bytes)` : null,
       });
     } catch (err) {
       log("Sign Error", { code: err.code, message: err.message });
     }
   });
 
+  document.getElementById("btn-sign-eip712")?.addEventListener("click", async () => {
+    if (!provider) return log("Error", "Discover & connect first");
+    try {
+      const deadline = String(Math.floor(Date.now() / 1000) + 3600);
+      const res = await provider.request({
+        method: "arc_pq_signTypedData_v4",
+        params: [
+          {
+            typedData: {
+              domain: {
+                name: "Arc PQ Vault Demo",
+                version: "1",
+                chainId: 5042,
+                verifyingContract: "0x0000000000000000000000000000000000005042",
+              },
+              primaryType: "PQVaultOrder",
+              types: {
+                EIP712Domain: [
+                  { name: "name", type: "string" },
+                  { name: "version", type: "string" },
+                  { name: "chainId", type: "uint256" },
+                  { name: "verifyingContract", type: "address" },
+                ],
+                Leg: [
+                  { name: "token", type: "address" },
+                  { name: "amount", type: "uint256" },
+                ],
+                PQVaultOrder: [
+                  { name: "maker", type: "address" },
+                  { name: "nonce", type: "uint256" },
+                  { name: "deadline", type: "uint256" },
+                  { name: "legs", type: "Leg[]" },
+                ],
+              },
+              message: {
+                maker: "0x000000000000000000000000000000000000dEaD",
+                nonce: String(Date.now()),
+                deadline,
+                legs: [
+                  { token: "0x3600000000000000000000000000000000000000", amount: "10000000" },
+                ],
+              },
+            },
+            humanSummary: "Demo EIP-712 PQVaultOrder (untrusted site display text)",
+          },
+        ],
+      });
+      lastSigned = res;
+      log(`Signed EIP-712 (${res.algorithm})`, {
+        ...res,
+        signature: `${res.signature.slice(0, 34)}... (${(res.signature.length - 2) / 2} bytes)`,
+        calldata: res.calldata ? `${res.calldata.slice(0, 34)}... (${(res.calldata.length - 2) / 2} bytes)` : null,
+      });
+    } catch (err) {
+      log("EIP-712 Sign Error", { code: err.code, message: err.message });
+    }
+  });
+
   document.getElementById("btn-verify")?.addEventListener("click", async () => {
-    if (!lastSigned) return log("Error", "Sign a structured digest first");
+    if (!lastSigned) return log("Error", "Sign a structured or EIP-712 digest first");
+    if (!lastSigned.calldata) {
+      return log("Off-Chain Signature", `Algorithm ${lastSigned.algorithm} is off-chain experimental and has no Arc 0x1800...0004 precompile calldata.`);
+    }
     const resultHex = await arcEthCall(PRECOMPILE, lastSigned.calldata);
     const valid = resultHex === "0x0000000000000000000000000000000000000000000000000000000000000001";
     log("Arc Mainnet Read-Only eth_call Verification (NOT an on-chain attestation)", {

@@ -10,8 +10,20 @@
  *   - Zero innerHTML usage (textContent / DOM builders + createElementNS SVG only)
  */
 
+import { getPQAlgorithmSpec, type PQAlgorithmId } from "../../../sdk/src/index.js";
 import type { PendingRequestRecord } from "../core/request-registry.js";
+import { assertPasskeyPrf, isWebAuthnAvailable } from "../core/webauthn-prf.js";
 import { createBrandEmblem, createIcon } from "./icons.js";
+
+type PasskeyMeta =
+  | { readonly enabled: false }
+  | {
+      readonly enabled: true;
+      readonly credentialIdB64: string;
+      readonly prfSaltB64: string;
+      readonly createdAt: string;
+      readonly label: string;
+    };
 
 export const APPROVE_GUARD_MS = 400;
 export const MAX_SAFE_DATE_SECONDS = 8_640_000_000_000n;
@@ -44,6 +56,7 @@ const requestId =
     : "";
 let pending: PendingRequestRecord | null = null;
 let unlocked = false;
+let passkeyMeta: PasskeyMeta = { enabled: false };
 let busyText: string | null = null;
 let errorText: string | null = null;
 let blindAckChecked = false;
@@ -155,7 +168,7 @@ function render() {
           el("div", { class: "brand-sub" }, "Trusted Extension Context · AchSwap"),
         ),
       ),
-      el("span", { class: "pill pill-cyan" }, "FIPS 205"),
+      el("span", { class: "pill pill-cyan" }, "FIPS 205 / 204"),
     ),
   );
 
@@ -203,6 +216,33 @@ function render() {
 
   if (!unlocked) {
     const passInput = el("input", { type: "password", placeholder: "Enter vault passphrase" });
+    const passkeyUnlockBtn =
+      passkeyMeta.enabled && isWebAuthnAvailable()
+        ? el(
+            "button",
+            { class: "btn btn-cyan btn-block", type: "button", disabled: Boolean(busyText) },
+            createIcon("shield", 14),
+            `Unlock with Passkey (${passkeyMeta.label})`,
+          )
+        : null;
+    if (passkeyUnlockBtn && passkeyMeta.enabled) {
+      const meta = passkeyMeta;
+      passkeyUnlockBtn.addEventListener("click", async () => {
+        busyText = "Waiting for WebAuthn passkey verification...";
+        errorText = null;
+        render();
+        try {
+          const res = await assertPasskeyPrf(meta.credentialIdB64, meta.prfSaltB64);
+          await sendUiCmd("UNLOCK_VAULT_WITH_PASSKEY", { prfOutputHex: res.prfOutputHex });
+          busyText = null;
+          await loadPending();
+        } catch (e) {
+          busyText = null;
+          errorText = e instanceof Error ? e.message : "Passkey unlock failed";
+          render();
+        }
+      });
+    }
     const rejectLockedBtn = el("button", { class: "btn btn-danger", type: "button", disabled: Boolean(busyText) }, "Reject Request");
     rejectLockedBtn.addEventListener("click", async () => {
       try {
@@ -217,6 +257,8 @@ function render() {
       "form",
       { class: "card card-hero" },
       el("div", { class: "section-title" }, createIcon("lock", 13), "Unlock Vault to Review & Approve"),
+      passkeyUnlockBtn,
+      passkeyUnlockBtn ? el("div", { class: "muted" }, "Or unlock with your recovery passphrase:") : null,
       passInput,
       el(
         "div",
@@ -245,6 +287,11 @@ function render() {
   }
 
   const payload = pending.payload;
+  const activeAlgorithm: PQAlgorithmId =
+    payload.kind === "connect" ? "SLH-DSA-SHA2-128s" : (payload.algorithm ?? "SLH-DSA-SHA2-128s");
+  const algSpec = getPQAlgorithmSpec(activeAlgorithm);
+  const formatPkDisplay = (pkHex: string): string =>
+    pkHex.length > 74 ? `${pkHex.slice(0, 34)}…${pkHex.slice(-24)}` : pkHex;
 
   if (payload.kind === "connect") {
     root.appendChild(
@@ -255,7 +302,7 @@ function render() {
         el(
           "div",
           {},
-          "Allow this site to read your SLH-DSA-SHA2-128s public keys and request future signature approvals. Secret keys are never shared, and every signature still requires explicit confirmation.",
+          "Allow this site to read your post-quantum public keys and request future signature approvals. Secret keys are never shared, and every signature still requires explicit confirmation.",
         ),
       ),
     );
@@ -271,10 +318,24 @@ function render() {
         "div",
         { class: "row" },
         el("span", { class: "section-title" }, createIcon("shield", 13), "Canonical Structured Signature"),
-        payload.isDevTestKey
-          ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY")
-          : el("span", { class: "pill pill-cyan" }, "ArcPQDigestV1"),
+        el(
+          "div",
+          { class: "pills" },
+          el("span", { class: "pill pill-cyan" }, "ArcPQDigestV1"),
+          algSpec.onChainStatus !== "live"
+            ? el("span", { class: "pill pill-warn" }, `${algSpec.id} · OFF-CHAIN`)
+            : null,
+          payload.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
+        ),
       ),
+      algSpec.onChainStatus !== "live"
+        ? el(
+            "div",
+            { class: "muted" },
+            `Off-chain experimental ${algSpec.fips} key — not verified by Arc's 0x1800…0004 precompile.`,
+          )
+        : null,
+      kvRow("Algorithm", `${algSpec.id} (${algSpec.fips})`, false),
       kvRow("Extension-Computed Digest (32 B)", payload.computedDigestHex),
       kvRow("Chain ID", String(s.chainId) + (s.chainId === 5042 ? " (Arc Mainnet)" : " (NON-ARC CHAIN!)")),
       kvRow("Verifying Contract", s.verifyingContract + (isZeroContract ? " (ZERO ADDRESS — OFF-CONTRACT)" : "")),
@@ -283,11 +344,90 @@ function render() {
       kvRow("Deadline (Unix)", formatDeadlineDisplay(s.deadline, nowSec)),
       kvRow("Key Epoch", s.keyEpoch),
       kvRow("Payload Hash (32 B)", s.payloadHash),
-      kvRow("Signing Public Key (32 B)", payload.publicKey),
+      kvRow(`Signing Public Key (${algSpec.publicKeyBytes} B)`, formatPkDisplay(payload.publicKey)),
     );
     root.appendChild(details);
 
     const untrusted = renderUntrustedBox(payload.untrustedHumanSummary, s.decodedFields);
+    if (untrusted) root.appendChild(untrusted);
+  } else if (payload.kind === "signTypedData") {
+    const d = payload.domain;
+    const isArcChain = d.chainId === "5042";
+    const domainChainDisplay =
+      d.chainId !== undefined
+        ? `${d.chainId}${isArcChain ? " (Arc Mainnet)" : " (NON-ARC CHAIN!)"}`
+        : "(omitted in domain)";
+
+    const details = el(
+      "div",
+      { class: "card" },
+      el(
+        "div",
+        { class: "row" },
+        el("span", { class: "section-title" }, createIcon("shield", 13), "EIP-712 Typed Data Signature"),
+        el(
+          "div",
+          { class: "pills" },
+          el("span", { class: "pill pill-cyan" }, "EIP-712"),
+          algSpec.onChainStatus !== "live"
+            ? el("span", { class: "pill pill-warn" }, `${algSpec.id} · OFF-CHAIN`)
+            : el("span", { class: "pill pill-ok" }, algSpec.id),
+          payload.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
+        ),
+      ),
+      algSpec.onChainStatus !== "live"
+        ? el(
+            "div",
+            { class: "muted" },
+            `Off-chain experimental ${algSpec.fips} key — not verified by Arc's 0x1800…0004 precompile.`,
+          )
+        : null,
+      kvRow("Primary Type", payload.primaryType, false),
+      d.name !== undefined ? kvRow("Domain Name", d.name, false) : null,
+      d.version !== undefined ? kvRow("Domain Version", d.version, false) : null,
+      kvRow("Domain Chain ID", domainChainDisplay),
+      d.verifyingContract !== undefined
+        ? kvRow(
+            "Verifying Contract",
+            d.verifyingContract +
+              (d.verifyingContract === "0x0000000000000000000000000000000000000000"
+                ? " (ZERO ADDRESS)"
+                : ""),
+          )
+        : kvRow("Verifying Contract", "(omitted in domain)"),
+      d.salt !== undefined ? kvRow("Domain Salt (32 B)", d.salt) : null,
+      kvRow("Extension-Computed Digest (32 B)", payload.computedDigestHex),
+      kvRow("Domain Separator (32 B)", payload.domainSeparatorHex),
+      kvRow("Struct Hash (32 B)", payload.structHashHex),
+      kvRow(`Signing Public Key (${algSpec.publicKeyBytes} B)`, formatPkDisplay(payload.publicKey)),
+    );
+    root.appendChild(details);
+
+    const fieldsCard = el(
+      "div",
+      { class: "card" },
+      el(
+        "div",
+        { class: "row" },
+        el("span", { class: "section-title" }, createIcon("layers", 13), `Typed Fields (${payload.primaryType})`),
+        el("span", { class: "pill pill-muted" }, `${payload.displayRows.length} fields`),
+      ),
+    );
+    for (const row of payload.displayRows) {
+      fieldsCard.appendChild(kvRow(`${row.path} (${row.type})`, row.value));
+    }
+    if (payload.displayTruncated) {
+      fieldsCard.appendChild(
+        el(
+          "div",
+          { class: "muted" },
+          "Additional fields were hashed into the EIP-712 digest above (preview capped for readability).",
+        ),
+      );
+    }
+    root.appendChild(fieldsCard);
+
+    const untrusted = renderUntrustedBox(payload.untrustedHumanSummary);
     if (untrusted) root.appendChild(untrusted);
   } else if (payload.kind === "signRaw") {
     const warnCard = el(
@@ -302,11 +442,12 @@ function render() {
       el(
         "div",
         {},
-        "WARNING: This request signs raw bytes directly without ArcPQDigestV1 domain separation. Arc PQ Signer cannot verify chain, contract, nonce, or expiry bindings.",
+        "WARNING: This request signs raw bytes directly without ArcPQDigestV1 or EIP-712 domain separation. Arc PQ Signer cannot verify chain, contract, nonce, or expiry bindings.",
       ),
       payload.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
+      kvRow("Algorithm", `${algSpec.id} (${algSpec.fips})`, false),
       kvRow(`Raw Message (${payload.messageByteLength} bytes)`, payload.messageHex.slice(0, 260) + (payload.messageHex.length > 260 ? "…" : "")),
-      kvRow("Signing Public Key (32 B)", payload.publicKey),
+      kvRow(`Signing Public Key (${algSpec.publicKeyBytes} B)`, formatPkDisplay(payload.publicKey)),
     );
     const ackBox = el("input", { type: "checkbox", checked: blindAckChecked });
     ackBox.addEventListener("change", () => {
@@ -344,7 +485,7 @@ function render() {
     Boolean(busyText) ||
     (payload.kind === "signRaw" && !blindAckChecked);
   const approveLabel =
-    payload.kind === "connect" ? "Approve Connection" : "Sign with SLH-DSA-SHA2-128s";
+    payload.kind === "connect" ? "Approve Connection" : `Sign with ${activeAlgorithm}`;
   const approveBtn = el(
     "button",
     { class: "btn btn-primary", type: "button", disabled: approveDisabled },
@@ -356,7 +497,9 @@ function render() {
     busyText =
       payload.kind === "connect"
         ? "Granting origin permission..."
-        : "Signing SLH-DSA-SHA2-128s in background worker (~1-2s pure JS)...";
+        : activeAlgorithm === "SLH-DSA-SHA2-128s"
+          ? "Signing SLH-DSA-SHA2-128s in background worker (~1-2s pure JS)..."
+          : `Signing ${activeAlgorithm} in background worker...`;
     errorText = null;
     render();
     try {
@@ -377,12 +520,14 @@ function render() {
 
 async function loadPending() {
   try {
-    const res = await sendUiCmd<{ request: PendingRequestRecord | null; unlocked: boolean }>(
-      "GET_PENDING_REQUEST",
-      { requestId },
-    );
+    const res = await sendUiCmd<{
+      request: PendingRequestRecord | null;
+      unlocked: boolean;
+      passkeyMeta?: PasskeyMeta;
+    }>("GET_PENDING_REQUEST", { requestId });
     pending = res.request;
     unlocked = res.unlocked;
+    passkeyMeta = res.passkeyMeta ?? { enabled: false };
   } catch (e) {
     errorText = e instanceof Error ? e.message : "Failed to load request";
   }

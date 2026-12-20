@@ -1,19 +1,48 @@
 {
   "name": "@achswap/arc-pq-sdk",
-  "version": "0.1.0",
-  "description": "Experimental TypeScript SDK for discovering Arc PQ Signer providers, computing canonical ArcPQDigestV1 digests, and verifying SLH-DSA-SHA2-128s signatures via Arc Mainnet's precompile.",
+  "version": "0.2.0",
+  "description": "TypeScript SDK for discovering Arc PQ Signer providers, computing canonical ArcPQDigestV1 and EIP-712 typed-data digests, managing post-quantum algorithm agility (SLH-DSA-SHA2-128s, ML-DSA-65, ML-DSA-87), and verifying SLH-DSA-SHA2-128s signatures via Arc Mainnet's precompile.",
   "license": "MIT",
   "author": "AchSwap",
+  "homepage": "https://github.com/Achswap/arc-pq-signer#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Achswap/arc-pq-signer.git",
+    "directory": "sdk"
+  },
+  "bugs": {
+    "url": "https://github.com/Achswap/arc-pq-signer/issues"
+  },
+  "keywords": [
+    "arc",
+    "achswap",
+    "post-quantum",
+    "slh-dsa",
+    "ml-dsa",
+    "fips-205",
+    "fips-204",
+    "eip-712",
+    "evm",
+    "pq-signer"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     }
   },
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "dependencies": {
-    "@noble/hashes": "~2.0.0"
+    "@noble/hashes": "^2.5.0"
   }
 }

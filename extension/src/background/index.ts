@@ -10,17 +10,16 @@
  */
 
 import {
-  ARC_PQ_ALGORITHM_ID,
   ARC_PQ_ERROR_CODES,
-  ARC_PQ_FRAMING,
-  ARC_PQ_PRECOMPILE_ADDRESS,
-  ARC_PQ_VERIFY_SELECTOR,
   bytesToHex,
   encodeVerifySlhDsaCalldata,
+  getPQAlgorithmSpec,
   hexToBytes,
+  isPQAlgorithmId,
   verifyOnArcPrecompile,
   type ArcPQAccount,
   type HexString,
+  type PQAlgorithmId,
 } from "../../../sdk/src/index.js";
 import { ArcPQRpcError } from "../core/origin-guard.js";
 import { PendingRequestRegistry, type PendingRequestRecord } from "../core/request-registry.js";
@@ -31,17 +30,22 @@ import {
   createEmptyVaultPlaintext,
   createKeyRecordFromRaw,
   decryptVaultWithKeyExport,
+  decryptVaultWithRawKey,
   encryptVaultWithRawKey,
   exportDerivedKeyBytes,
   randomBytes,
   toPublicAccount,
+  unwrapVaultKeyWithPrf,
+  wrapVaultKeyWithPrf,
   zeroizeBytes,
   type EncryptedVaultBlob,
+  type PasskeyWrappedVaultKey,
   type VaultKeyRecord,
   type VaultPlaintext,
 } from "../core/vault.js";
 
 const STORAGE_VAULT_BLOB = "arc_pq_vault_v1";
+const STORAGE_PASSKEY_WRAP = "arc_pq_passkey_wrap_v1";
 const STORAGE_PERMISSIONS = "arc_pq_permissions_v1";
 const STORAGE_UI_PREFS = "arc_pq_ui_prefs_v1";
 const SESSION_UNLOCKED_VAULT = "arc_pq_session_vault_v1";
@@ -207,6 +211,22 @@ async function lockVault(reason = "Vault locked"): Promise<void> {
 async function getVaultBlob(): Promise<EncryptedVaultBlob | null> {
   const data = await chrome.storage.local.get(STORAGE_VAULT_BLOB);
   return (data[STORAGE_VAULT_BLOB] as EncryptedVaultBlob | undefined) ?? null;
+}
+
+async function getPasskeyWrap(): Promise<PasskeyWrappedVaultKey | null> {
+  const data = await chrome.storage.local.get(STORAGE_PASSKEY_WRAP);
+  return (data[STORAGE_PASSKEY_WRAP] as PasskeyWrappedVaultKey | undefined) ?? null;
+}
+
+function toPublicPasskeyMeta(wrap: PasskeyWrappedVaultKey | null) {
+  if (!wrap) return { enabled: false as const };
+  return {
+    enabled: true as const,
+    credentialIdB64: wrap.credentialIdB64,
+    prfSaltB64: wrap.prfSaltB64,
+    createdAt: wrap.createdAt,
+    label: wrap.label,
+  };
 }
 
 async function hasInitializedVault(): Promise<boolean> {
@@ -481,6 +501,7 @@ function isTrustedUiSender(sender: chrome.runtime.MessageSender): boolean {
 
 async function buildUiState() {
   const blob = await getVaultBlob();
+  const passkeyWrap = await getPasskeyWrap();
   const perms = await getPermittedOrigins();
   const uiPrefs = await getUiPrefs();
   const pending = registry.list();
@@ -490,6 +511,7 @@ async function buildUiState() {
     activeKeyId: cachedVault?.activeKeyId ?? null,
     accounts: cachedVault ? cachedVault.keys.map(toPublicAccount) : [],
     settings: cachedVault?.settings ?? { idleLockMinutes: 15, developerMode: false },
+    passkeyMeta: toPublicPasskeyMeta(passkeyWrap),
     uiPrefs,
     permissions: Object.values(perms),
     pendingRequests: pending,
@@ -565,6 +587,39 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     return buildUiState();
   }
 
+  if (action === "UNLOCK_VAULT_WITH_PASSKEY") {
+    const startGen = vaultGeneration;
+    const prfOutputHex = String(cmd.prfOutputHex || "");
+    const blob = await getVaultBlob();
+    if (!blob) throw new Error("No vault initialized");
+    const wrap = await getPasskeyWrap();
+    if (!wrap) throw new Error("Passkey unlock is not enabled for this vault");
+    const prfBytes = hexToBytes(prfOutputHex, "prfOutputHex");
+    let rawKeyBytes: Uint8Array | null = null;
+    try {
+      rawKeyBytes = await unwrapVaultKeyWithPrf(wrap, prfBytes);
+    } finally {
+      zeroizeBytes(prfBytes);
+    }
+    try {
+      const opened = await decryptVaultWithRawKey(blob, rawKeyBytes);
+      if (vaultGeneration !== startGen) {
+        zeroizeBytes(opened.rawKeyBytes);
+        zeroizeBytes(opened.salt);
+        throw new Error("Vault state changed while unlocking");
+      }
+      cachedVault = opened.plaintext;
+      cachedDerivedKey = opened.rawKeyBytes;
+      cachedSalt = opened.salt;
+      cachedIterations = opened.iterations;
+      await persistSessionUnlocked();
+      return buildUiState();
+    } catch (err) {
+      if (cachedDerivedKey !== rawKeyBytes) zeroizeBytes(rawKeyBytes);
+      throw err;
+    }
+  }
+
   if (action === "LOCK_VAULT") {
     await lockVault("Vault manually locked");
     return buildUiState();
@@ -574,14 +629,24 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     vaultGeneration++;
     await lockVault("Vault reset");
     await closeOffscreenDocumentSafely();
-    await chrome.storage.local.remove([STORAGE_VAULT_BLOB, STORAGE_PERMISSIONS, STORAGE_UI_PREFS]);
+    await chrome.storage.local.remove([
+      STORAGE_VAULT_BLOB,
+      STORAGE_PASSKEY_WRAP,
+      STORAGE_PERMISSIONS,
+      STORAGE_UI_PREFS,
+    ]);
     return buildUiState();
   }
 
   // EXT-05: Allow viewing/rejecting pending requests while locked so approve.html can render unlock/reject UI.
   if (action === "GET_PENDING_REQUEST") {
     const requestId = String(cmd.requestId || "");
-    return { request: registry.get(requestId), unlocked: Boolean(cachedVault) };
+    const passkeyWrap = await getPasskeyWrap();
+    return {
+      request: registry.get(requestId),
+      unlocked: Boolean(cachedVault),
+      passkeyMeta: toPublicPasskeyMeta(passkeyWrap),
+    };
   }
 
   if (action === "REJECT_REQUEST") {
@@ -617,11 +682,46 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     throw new Error("Vault is locked");
   }
 
+  if (action === "ENABLE_PASSKEY_UNLOCK") {
+    if (!cachedDerivedKey) {
+      throw new Error("Vault encryption key unavailable; unlock with passphrase first");
+    }
+    const credentialIdB64 = String(cmd.credentialIdB64 || "");
+    const prfSaltB64 = String(cmd.prfSaltB64 || "");
+    const prfOutputHex = String(cmd.prfOutputHex || "");
+    const label = typeof cmd.label === "string" ? cmd.label : "Device Passkey";
+    const prfBytes = hexToBytes(prfOutputHex, "prfOutputHex");
+    try {
+      const wrapped = await wrapVaultKeyWithPrf({
+        vaultRawKeyBytes: cachedDerivedKey,
+        prfOutputBytes: prfBytes,
+        credentialIdB64,
+        prfSaltB64,
+        label,
+      });
+      await chrome.storage.local.set({ [STORAGE_PASSKEY_WRAP]: wrapped });
+      return buildUiState();
+    } finally {
+      zeroizeBytes(prfBytes);
+    }
+  }
+
+  if (action === "DISABLE_PASSKEY_UNLOCK") {
+    await chrome.storage.local.remove([STORAGE_PASSKEY_WRAP]);
+    return buildUiState();
+  }
+
   if (action === "GENERATE_KEY") {
     const startGen = vaultGeneration;
+    const rawAlg = cmd.algorithm === undefined ? "SLH-DSA-SHA2-128s" : cmd.algorithm;
+    if (!isPQAlgorithmId(rawAlg)) {
+      throw new Error(`Unsupported PQ algorithm: ${String(rawAlg)}`);
+    }
+    const algorithm: PQAlgorithmId = rawAlg;
     const label = String(cmd.label || `Arc PQ Key #${cachedVault.keys.length + 1}`);
     const keypair = await callCryptoWorker<{ publicKeyHex: HexString; secretKeyHex: HexString }>({
       op: "keygen",
+      algorithm,
     });
     const pkBytes = hexToBytes(keypair.publicKeyHex, "pk");
     const skBytes = hexToBytes(keypair.secretKeyHex, "sk");
@@ -629,6 +729,7 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     try {
       rec = createKeyRecordFromRaw({
         label,
+        algorithm,
         publicKey: pkBytes,
         secretKey: skBytes,
         isDevTestKey: false,
@@ -735,12 +836,14 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     const keyId = String(cmd.keyId || cachedVault.activeKeyId || "");
     const keyRec = cachedVault.keys.find((k) => k.keyId === keyId);
     if (!keyRec) throw new Error("No active key selected");
+    const spec = getPQAlgorithmSpec(keyRec.algorithm);
     const messageHex = String(cmd.messageHex || "0x") as HexString;
     const hedging = cmd.hedging === "deterministic" ? "deterministic" : "hedged";
-    const verifyLive = Boolean(cmd.verifyLive);
+    const verifyLive = Boolean(cmd.verifyLive) && spec.onChainStatus === "live";
 
     const signed = await callCryptoWorker<{ signatureHex: HexString; durationMs: number }>({
       op: "sign",
+      algorithm: keyRec.algorithm,
       secretKeyHex: keyRec.secretKeyHex,
       messageHex,
       hedging,
@@ -748,19 +851,23 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
 
     const localVerify = await callCryptoWorker<{ valid: boolean; durationMs: number }>({
       op: "verify",
+      algorithm: keyRec.algorithm,
       publicKeyHex: keyRec.publicKeyHex,
       messageHex,
       signatureHex: signed.signatureHex,
     });
 
-    const calldata = encodeVerifySlhDsaCalldata(
-      keyRec.publicKeyHex,
-      messageHex,
-      signed.signatureHex,
-    );
+    const calldata =
+      keyRec.algorithm === "SLH-DSA-SHA2-128s"
+        ? encodeVerifySlhDsaCalldata(
+            keyRec.publicKeyHex,
+            messageHex,
+            signed.signatureHex,
+          )
+        : null;
 
     let liveVerify = null;
-    if (verifyLive) {
+    if (verifyLive && keyRec.algorithm === "SLH-DSA-SHA2-128s") {
       liveVerify = await verifyOnArcPrecompile({
         publicKey: keyRec.publicKeyHex,
         message: messageHex,
@@ -769,12 +876,13 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     }
 
     return {
+      algorithm: keyRec.algorithm,
       publicKey: keyRec.publicKeyHex,
       isDevTestKey: keyRec.isDevTestKey,
       messageHex,
       signatureHex: signed.signatureHex,
-      calldataHex: bytesToHex(calldata),
-      calldataBytes: calldata.length,
+      calldataHex: calldata ? bytesToHex(calldata) : null,
+      calldataBytes: calldata ? calldata.length : 0,
       signDurationMs: signed.durationMs,
       localVerify,
       liveVerify,
@@ -799,6 +907,11 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     if (keyRec.isDevTestKey) {
       throw new Error("Refusing to sign a mainnet registry transaction with a deterministic DEV TEST KEY");
     }
+    if (keyRec.algorithm !== "SLH-DSA-SHA2-128s") {
+      throw new Error(
+        `Arc Mainnet on-chain registries currently require SLH-DSA-SHA2-128s (active key is ${keyRec.algorithm}). Switch to an SLH-DSA-SHA2-128s key first.`,
+      );
+    }
     const digestHex = String(cmd.digestHex || "");
     if (!DIGEST_32B_RE.test(digestHex)) {
       throw new Error("digestHex must be a 32-byte 0x-prefixed hex digest");
@@ -806,6 +919,7 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
 
     const signed = await callCryptoWorker<{ signatureHex: HexString; durationMs: number }>({
       op: "sign",
+      algorithm: keyRec.algorithm,
       secretKeyHex: keyRec.secretKeyHex,
       messageHex: digestHex,
       hedging: "hedged",
@@ -817,6 +931,7 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
 
     const localVerify = await callCryptoWorker<{ valid: boolean; durationMs: number }>({
       op: "verify",
+      algorithm: keyRec.algorithm,
       publicKeyHex: keyRec.publicKeyHex,
       messageHex: digestHex,
       signatureHex: signed.signatureHex,
@@ -949,14 +1064,16 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
     }
 
     const messageHex =
-      payload.kind === "signStructured"
+      payload.kind === "signStructured" || payload.kind === "signTypedData"
         ? payload.computedDigestHex
         : payload.messageHex;
 
+    const algSpec = getPQAlgorithmSpec(keyRec.algorithm);
     let signed: { signatureHex: HexString; durationMs: number };
     try {
       signed = await callCryptoWorker<{ signatureHex: HexString; durationMs: number }>({
         op: "sign",
+        algorithm: keyRec.algorithm,
         secretKeyHex: keyRec.secretKeyHex,
         messageHex,
         hedging: payload.hedging,
@@ -974,7 +1091,7 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
       throw err;
     }
 
-    // EXT-01 & EXT-03: Strict post-sign revalidation after ~13s signing across ALL security invariants.
+    // EXT-01 & EXT-03: Strict post-sign revalidation after offscreen signing across ALL security invariants.
     const permsAfter = await getPermittedOrigins();
     const originStillPermitted = Boolean(permsAfter[req.origin]);
     const stillSameRecord = registry.get(internalRequestId) === req;
@@ -1007,36 +1124,58 @@ async function handleUiCommand(cmd: Record<string, unknown>): Promise<unknown> {
       throw new Error("Approval state changed while signing; signature discarded");
     }
 
-    const calldata = encodeVerifySlhDsaCalldata(
-      keyRec.publicKeyHex,
-      messageHex,
-      signed.signatureHex,
-    );
+    const calldataHex: HexString | null =
+      keyRec.algorithm === "SLH-DSA-SHA2-128s"
+        ? bytesToHex(
+            encodeVerifySlhDsaCalldata(
+              keyRec.publicKeyHex,
+              messageHex,
+              signed.signatureHex,
+            ),
+          )
+        : null;
+    const precompileAddr = algSpec.precompile ? algSpec.precompile.address : null;
+    const precompileSel = algSpec.precompile ? algSpec.precompile.selector : null;
 
     const result =
       payload.kind === "signStructured"
         ? {
-            algorithm: ARC_PQ_ALGORITHM_ID,
-            framing: ARC_PQ_FRAMING,
+            algorithm: algSpec.id,
+            framing: algSpec.framing,
             publicKey: keyRec.publicKeyHex,
             digest: payload.computedDigestHex,
             signature: signed.signatureHex,
-            calldata: bytesToHex(calldata),
-            precompile: ARC_PQ_PRECOMPILE_ADDRESS,
-            selector: ARC_PQ_VERIFY_SELECTOR,
+            calldata: calldataHex,
+            precompile: precompileAddr,
+            selector: precompileSel,
             isDevTestKey: keyRec.isDevTestKey,
           }
-        : {
-            algorithm: ARC_PQ_ALGORITHM_ID,
-            framing: ARC_PQ_FRAMING,
-            publicKey: keyRec.publicKeyHex,
-            messageHex: payload.messageHex,
-            signature: signed.signatureHex,
-            calldata: bytesToHex(calldata),
-            precompile: ARC_PQ_PRECOMPILE_ADDRESS,
-            selector: ARC_PQ_VERIFY_SELECTOR,
-            isDevTestKey: keyRec.isDevTestKey,
-          };
+        : payload.kind === "signTypedData"
+          ? {
+              algorithm: algSpec.id,
+              framing: algSpec.framing,
+              publicKey: keyRec.publicKeyHex,
+              primaryType: payload.primaryType,
+              domainSeparator: payload.domainSeparatorHex,
+              structHash: payload.structHashHex,
+              digest: payload.computedDigestHex,
+              signature: signed.signatureHex,
+              calldata: calldataHex,
+              precompile: precompileAddr,
+              selector: precompileSel,
+              isDevTestKey: keyRec.isDevTestKey,
+            }
+          : {
+              algorithm: algSpec.id,
+              framing: algSpec.framing,
+              publicKey: keyRec.publicKeyHex,
+              messageHex: payload.messageHex,
+              signature: signed.signatureHex,
+              calldata: calldataHex,
+              precompile: precompileAddr,
+              selector: precompileSel,
+              isDevTestKey: keyRec.isDevTestKey,
+            };
 
     const resolved = registry.resolve(internalRequestId, result, req.origin, req);
     if (!resolved) {

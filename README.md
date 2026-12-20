@@ -2,7 +2,7 @@
 
 **Developed by AchSwap**
 
-*An open-source post-quantum (`SLH-DSA-SHA2-128s` / NIST FIPS 205) signing companion, experimental provider specification, TypeScript SDK, Solidity verifier, and cross-language test vector suite for the Arc ecosystem.*
+*An open-source post-quantum (**NIST FIPS 205 `SLH-DSA-SHA2-128s`** live on Arc Mainnet + experimental off-chain **NIST FIPS 204 `ML-DSA-65` / `ML-DSA-87`** agility) signing companion, **EIP-712 (`arc_pq_signTypedData_v4`)** + `ArcPQDigestV1` provider specification, TypeScript SDK, offline air-gapped CLI, Solidity verifier, and cross-language test vector suite for the Arc ecosystem.*
 
 > **Experimental · Developer-first · Non-custodial by design · MIT License**  
 > Free to use, zero fees, commercial reuse permitted under MIT. Not affiliated with or endorsed by Circle or Arc.
@@ -33,14 +33,16 @@ Empirically verified via read-only `eth_call` / `eth_estimateGas` against live *
 
 | Path | Description |
 |---|---|
-| `extension/` | Strict MV3 Chrome extension (AES-256-GCM + PBKDF2-600k encrypted vault, offscreen Web Worker crypto, dual-registry `Register` tab for both **Arc Official** `0x8782…2BD8` and **AchSwap** `0xd360…b5cf` with live Arc Mainnet status & simulation, trusted origin/frame binding, anti-blind-signing UI, built-in read-only precompile verifier) |
-| `spec/ARC-PQ-PROVIDER-SPEC.md` | Experimental Proposal v0.1.0 for collision-free `arc-pq:*` discovery, canonical `ArcPQDigestV1` digests, and RPC methods |
-| `sdk/` | `@achswap/arc-pq-sdk` TypeScript library (provider discovery, `computeArcPQDigestV1`, Circle `PQRegistry` & AchSwap `AchPQKeyRegistry` encoders/readers, `simulateCallOnArc`, read-only `verifyOnArcPrecompile`) |
+| `extension/` | Strict MV3 Chrome extension (`v0.2.0`): AES-256-GCM + PBKDF2-600k encrypted vault with optional **WebAuthn Passkey PRF unlock** (passphrase always retained as fallback), multi-algorithm keygen (`SLH-DSA-SHA2-128s` Arc-live + `ML-DSA-65`/`ML-DSA-87` off-chain), trusted **EIP-712 (`arc_pq_signTypedData_v4`)** & `ArcPQDigestV1` approval popups, dual-registry `Register` tab (**Arc Official** `0x8782…2BD8` & **AchSwap** `0xd360…b5cf`), and built-in read-only verifier |
+| `cli/arc-pq-cli.mjs` | **Zero-network air-gapped CLI signer** (`npm run cli`): prefers native Node/OpenSSL 3.5+ (~570ms SLH-DSA, <1ms ML-DSA) with `@noble/post-quantum@0.8.0` fallback; PBKDF2-600k + AES-256-GCM encrypted keystores (`0600`), supports `keygen`, `inspect`, `sign-structured`, `sign-eip712`, `sign-registry` (Circle + AchSwap), and `verify` |
+| `spec/ARC-PQ-PROVIDER-SPEC.md` | Experimental Proposal `v0.2.0` (backwards-compatible with `v0.1.0`) for collision-free `arc-pq:*` discovery, `ArcPQDigestV1`, `arc_pq_signTypedData_v4` (EIP-712), and versioned algorithm agility |
+| `sdk/` | `@achswap/arc-pq-sdk` TypeScript library (provider discovery, `computeArcPQDigestV1`, spec-exact hardened `computeEip712Digest`, versioned `PQ_ALGORITHM_REGISTRY`, pluggable `ArcPQSignerBackend` interface for browser/CLI/HSM backends, Circle & AchSwap registry helpers, read-only `verifyOnArcPrecompile`) |
 | `contracts/` | MIT Quantum Arc Solidity suite (`AchPQVerifier.sol`, `AchPQKeyRegistry.sol`, `AchPQSignatureEnforcer.sol`, `AchPQSafeGuard.sol`, interfaces, and `PRIVILEGED_SURFACE_INVENTORY.md`) matching the SDK byte-for-byte |
-| `test-vectors/` | Deterministic positive & negative `SLH-DSA-SHA2-128s` + `ArcPQDigestV1` test vectors cross-verified across `@noble/post-quantum`, OpenSSL 3.5+, and Arc Mainnet |
-| `benchmarks/` | Reproducible client/server signing, verification, KDF, and Arc gas/USDC cost benchmarks (`RESULTS.md`) |
-| `examples/demo-dapp/` | Standalone zero-bundler developer demo dApp proving collision-free discovery alongside EIP-6963 wallets, with 1-click MetaMask registration & attestation for both Arc Official and AchSwap |
-| `SECURITY.md` | Complete MV3 threat model, trust boundaries, and honest limitations |
+| `test-vectors/` | Deterministic positive & negative `SLH-DSA-SHA2-128s` + `ArcPQDigestV1` test vectors cross-verified across `@noble/post-quantum@0.8.0`, OpenSSL 3.5+, and Arc Mainnet |
+| `benchmarks/` | Reproducible client/server `SLH-DSA-SHA2-128s`, `ML-DSA-65`, `ML-DSA-87`, KDF, and Arc gas/USDC cost benchmarks (`RESULTS.md`) |
+| `examples/demo-dapp/` | Standalone zero-bundler developer demo dApp proving collision-free discovery alongside EIP-6963 wallets, EIP-712 & `ArcPQDigestV1` signing, and 1-click MetaMask registration & attestation for both Arc Official and AchSwap |
+| `PRIVACY.md` & `docs/PUBLISHING.md` | Chrome Web Store privacy policy, deterministic `.zip` packager (`npm run pack:extension`), and exact npm & CWS release publishing runbook |
+| `SECURITY.md` | Complete MV3, WebAuthn PRF, EIP-712, and offline CLI threat model, trust boundaries, and honest limitations |
 
 ---
 
@@ -55,8 +57,21 @@ npm run build           # Compiles SDK + deterministic MV3 bundle + SHA256SUMS.t
 npm run repro:check     # Verifies two clean consecutive builds match byte-for-byte
 npm run audit:licenses  # Verifies every installed dependency has a permissive license
 npm run test:vectors    # Cross-verifies all 8 vectors (@noble + OpenSSL 3.5+ + SDK)
-npm run test:security   # Hostile-page, iframe, nav-race, vault, blind-sign, EIP-6963 tests
+npm run test:security   # Hostile-page, iframe, nav-race, vault, EIP-712, PRF, ML-DSA, CLI tests
+npm run pack:extension  # Repro-verified deterministic Chrome Web Store .zip + SHA256SUMS.txt
 ```
+
+### Offline Air-Gapped CLI Signer
+Generate an encrypted keystore and sign `ArcPQDigestV1`, EIP-712 typed data, or Arc/AchSwap registry transactions completely offline (auto-uses native Node/OpenSSL 3.5+ when available):
+
+```bash
+npm run cli -- keygen --out ./my-arc-pq.keystore.json --algorithm SLH-DSA-SHA2-128s
+npm run cli -- inspect --keystore ./my-arc-pq.keystore.json
+npm run cli -- sign-eip712 --keystore ./my-arc-pq.keystore.json --in ./order.eip712.json --out ./signed.json
+npm run cli -- verify --in ./signed.json
+```
+
+See [docs/PUBLISHING.md](docs/PUBLISHING.md) for npm (`@achswap/arc-pq-sdk`) and Chrome Web Store publishing commands.
 
 To also cross-verify every test vector via read-only `eth_call` against live Arc Mainnet:
 

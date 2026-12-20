@@ -12,6 +12,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { slh_dsa_sha2_128s } from "@noble/post-quantum/slh-dsa.js";
+import { ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const noblePkg = JSON.parse(
@@ -86,6 +87,35 @@ try {
 } catch {
   console.log("  (OpenSSL native slh-dsa-sha2-128s not available on this Node version)");
 }
+
+// Experimental off-chain FIPS 204 ML-DSA-65 & ML-DSA-87 benchmarks (@noble pure JS vs OpenSSL 3.5+ native)
+console.log("");
+for (const [label, nobleImpl, osslName] of [
+  ["ml_dsa_65", ml_dsa65, "ml-dsa-65"],
+  ["ml_dsa_87", ml_dsa87, "ml-dsa-87"],
+]) {
+  const mKp = nobleImpl.keygen();
+  const mSig = nobleImpl.sign(msg32, mKp.secretKey);
+  await runBench(`noble_${label}_keygen`, () => nobleImpl.keygen(), 50, 3);
+  await runBench(`noble_${label}_sign_32B`, () => nobleImpl.sign(msg32, mKp.secretKey), 50, 3);
+  await runBench(`noble_${label}_verify_32B`, () => nobleImpl.verify(mSig, msg32, mKp.publicKey), 100, 5);
+
+  try {
+    const oKp = crypto.generateKeyPairSync(osslName);
+    const oSig = crypto.sign(null, Buffer.from(msg32), oKp.privateKey);
+    await runBench(`openssl_${label}_keygen`, () => crypto.generateKeyPairSync(osslName), 100, 5);
+    await runBench(`openssl_${label}_sign_32B`, () => crypto.sign(null, Buffer.from(msg32), oKp.privateKey), 100, 5);
+    await runBench(`openssl_${label}_verify_32B`, () =>
+      crypto.verify(null, Buffer.from(msg32), oKp.publicKey, oSig),
+      100,
+      5,
+    );
+  } catch {
+    console.log(`  (OpenSSL native ${osslName} not available on this Node version)`);
+  }
+}
+
+console.log("");
 
 // Vault PBKDF2-SHA-256 600,000 iterations (OWASP 2023+ recommendation) via WebCrypto
 const salt = crypto.randomBytes(16);

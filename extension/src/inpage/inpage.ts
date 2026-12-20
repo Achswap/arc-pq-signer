@@ -8,11 +8,11 @@
  */
 
 import {
-  ARC_PQ_ALGORITHM_ID,
   ARC_PQ_EVENT_ANNOUNCE,
   ARC_PQ_EVENT_REQUEST,
   ARC_PQ_SPEC_VERSION,
 } from "../../../sdk/src/constants.js";
+import { SUPPORTED_PQ_ALGORITHM_IDS } from "../../../sdk/src/algorithms.js";
 
 const CHANNEL = "arc-pq-bridge-v1";
 const REQUEST_TIMEOUT_MS = 6 * 60 * 1000;
@@ -117,7 +117,7 @@ interface PendingClientCall {
       name: "Arc PQ Signer",
       rdns: "app.achswap.arc-pq-signer",
       specVersion: ARC_PQ_SPEC_VERSION,
-      algorithms: Object.freeze([ARC_PQ_ALGORITHM_ID]),
+      algorithms: Object.freeze([...SUPPORTED_PQ_ALGORITHM_IDS]),
       experimental: true,
     }),
     provider,

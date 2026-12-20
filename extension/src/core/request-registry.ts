@@ -9,7 +9,14 @@
  *   - Supports serialization into chrome.storage.session for MV3 SW restarts
  */
 
-import { ARC_PQ_ERROR_CODES, type ArcPQStructuredRequest, type HexString } from "../../../sdk/src/index.js";
+import {
+  ARC_PQ_ERROR_CODES,
+  type ArcPQStructuredRequest,
+  type Eip712DisplayRow,
+  type HexString,
+  type PQAlgorithmId,
+  type ValidatedEip712Domain,
+} from "../../../sdk/src/index.js";
 import { ArcPQRpcError, type TrustedSenderContext } from "./origin-guard.js";
 
 export const REQUEST_TTL_MS = 5 * 60 * 1000;
@@ -24,6 +31,7 @@ export type PendingRequestPayload =
   | {
       readonly kind: "signStructured";
       readonly keyId: string;
+      readonly algorithm?: PQAlgorithmId;
       readonly publicKey: HexString;
       readonly isDevTestKey: boolean;
       readonly structured: ArcPQStructuredRequest;
@@ -32,8 +40,26 @@ export type PendingRequestPayload =
       readonly hedging: "hedged" | "deterministic";
     }
   | {
+      readonly kind: "signTypedData";
+      readonly keyId: string;
+      readonly algorithm: PQAlgorithmId;
+      readonly publicKey: HexString;
+      readonly isDevTestKey: boolean;
+      readonly primaryType: string;
+      readonly domain: ValidatedEip712Domain;
+      readonly domainSeparatorHex: HexString;
+      readonly structHashHex: HexString;
+      readonly computedDigestHex: HexString;
+      readonly encodedType: string;
+      readonly displayRows: readonly Eip712DisplayRow[];
+      readonly displayTruncated: boolean;
+      readonly untrustedHumanSummary: string | null;
+      readonly hedging: "hedged" | "deterministic";
+    }
+  | {
       readonly kind: "signRaw";
       readonly keyId: string;
+      readonly algorithm?: PQAlgorithmId;
       readonly publicKey: HexString;
       readonly isDevTestKey: boolean;
       readonly messageHex: HexString;

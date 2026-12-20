@@ -1,36 +1,75 @@
 /**
- * Dedicated Web Worker for NIST FIPS 205 SLH-DSA-SHA2-128s operations.
- * Keeps ~13s pure-JS signing completely off the extension UI thread and
+ * Dedicated Web Worker for NIST FIPS 205 (`SLH-DSA-SHA2-128s`) and
+ * experimental off-chain FIPS 204 (`ML-DSA-65`, `ML-DSA-87`) operations.
+ * Keeps pure-JS PQ signing completely off the extension UI thread and
  * zeroizes secret key buffers in a `finally` block immediately after use.
  */
 
+import { ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { slh_dsa_sha2_128s } from "@noble/post-quantum/slh-dsa.js";
-import { bytesToHex, hexToBytes, SLH_DSA_SEED_BYTES } from "../../../sdk/src/index.js";
+import {
+  bytesToHex,
+  getPQAlgorithmSpec,
+  hexToBytes,
+  isPQAlgorithmId,
+  type PQAlgorithmId,
+} from "../../../sdk/src/index.js";
 
 type WorkerRequest =
-  | { id: string; op: "keygen"; seed48Hex?: string }
-  | { id: string; op: "sign"; secretKeyHex: string; messageHex: string; hedging: "hedged" | "deterministic" }
-  | { id: string; op: "verify"; publicKeyHex: string; messageHex: string; signatureHex: string };
+  | { id: string; op: "keygen"; algorithm?: PQAlgorithmId; seedHex?: string; seed48Hex?: string }
+  | {
+      id: string;
+      op: "sign";
+      algorithm?: PQAlgorithmId;
+      secretKeyHex: string;
+      messageHex: string;
+      hedging: "hedged" | "deterministic";
+    }
+  | {
+      id: string;
+      op: "verify";
+      algorithm?: PQAlgorithmId;
+      publicKeyHex: string;
+      messageHex: string;
+      signatureHex: string;
+    };
+
+function resolveSigner(rawAlg?: PQAlgorithmId) {
+  const algorithm: PQAlgorithmId = rawAlg ?? "SLH-DSA-SHA2-128s";
+  if (!isPQAlgorithmId(algorithm)) {
+    throw new Error(`Unsupported PQ algorithm: ${String(rawAlg)}`);
+  }
+  const spec = getPQAlgorithmSpec(algorithm);
+  const signer =
+    algorithm === "SLH-DSA-SHA2-128s"
+      ? slh_dsa_sha2_128s
+      : algorithm === "ML-DSA-65"
+        ? ml_dsa65
+        : ml_dsa87;
+  return { algorithm, spec, signer };
+}
 
 self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
   try {
+    const { algorithm, spec, signer } = resolveSigner(req.algorithm);
+
     if (req.op === "keygen") {
+      const rawSeedHex = req.seedHex ?? req.seed48Hex;
       let seed: Uint8Array | undefined;
-      if (req.seed48Hex) {
-        seed = hexToBytes(req.seed48Hex, "seed48Hex");
-        if (seed.length !== SLH_DSA_SEED_BYTES) {
-          throw new Error(`Seed must be ${SLH_DSA_SEED_BYTES} bytes`);
+      if (rawSeedHex) {
+        seed = hexToBytes(rawSeedHex, "seedHex");
+        if (seed.length !== spec.seedBytes) {
+          throw new Error(`Seed for ${algorithm} must be ${spec.seedBytes} bytes`);
         }
       }
-      const { publicKey, secretKey } = seed
-        ? slh_dsa_sha2_128s.keygen(seed)
-        : slh_dsa_sha2_128s.keygen();
+      const { publicKey, secretKey } = seed ? signer.keygen(seed) : signer.keygen();
       try {
         self.postMessage({
           id: req.id,
           ok: true,
           result: {
+            algorithm,
             publicKeyHex: bytesToHex(publicKey),
             secretKeyHex: bytesToHex(secretKey),
           },
@@ -46,15 +85,20 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       const sk = hexToBytes(req.secretKeyHex, "secretKeyHex");
       const msg = hexToBytes(req.messageHex, "messageHex");
       try {
+        if (sk.length !== spec.secretKeyBytes) {
+          throw new Error(`Invalid ${algorithm} secret key length`);
+        }
         const t0 = performance.now();
-        const sig = req.hedging === "deterministic"
-          ? slh_dsa_sha2_128s.sign(msg, sk, { extraEntropy: false })
-          : slh_dsa_sha2_128s.sign(msg, sk);
+        const sig =
+          req.hedging === "deterministic"
+            ? signer.sign(msg, sk, { extraEntropy: false })
+            : signer.sign(msg, sk);
         const durationMs = Math.round(performance.now() - t0);
         self.postMessage({
           id: req.id,
           ok: true,
           result: {
+            algorithm,
             signatureHex: bytesToHex(sig),
             durationMs,
           },
@@ -70,12 +114,15 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
       const msg = hexToBytes(req.messageHex, "messageHex");
       const sig = hexToBytes(req.signatureHex, "signatureHex");
       const t0 = performance.now();
-      const valid = slh_dsa_sha2_128s.verify(sig, msg, pk);
+      const valid =
+        pk.length === spec.publicKeyBytes &&
+        sig.length === spec.signatureBytes &&
+        signer.verify(sig, msg, pk);
       const durationMs = Number((performance.now() - t0).toFixed(2));
       self.postMessage({
         id: req.id,
         ok: true,
-        result: { valid, durationMs },
+        result: { algorithm, valid, durationMs },
       });
       return;
     }

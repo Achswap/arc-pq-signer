@@ -1,3 +1,6 @@
+import type { PQAlgorithmFraming, PQAlgorithmId, PQAlgorithmPrecompileBinding } from "./algorithms.js";
+import type { Eip712TypedData } from "./eip712.js";
+
 export type HexString = `0x${string}`;
 
 export interface ArcPQProviderInfo {
@@ -10,21 +13,18 @@ export interface ArcPQProviderInfo {
 }
 
 export interface ArcPQAlgorithmCapability {
-  readonly id: "SLH-DSA-SHA2-128s";
-  readonly fips: "FIPS-205";
+  readonly id: PQAlgorithmId;
+  readonly fips: "FIPS-205" | "FIPS-204";
   readonly mode: "pure-empty-context";
-  readonly publicKeyBytes: 32;
-  readonly signatureBytes: 7856;
-  readonly precompile: {
-    readonly chainId: number;
-    readonly address: HexString;
-    readonly selector: HexString;
-    readonly signature: string;
-  };
+  readonly publicKeyBytes: number;
+  readonly signatureBytes: number;
+  readonly onChainStatus: "live" | "experimental-offchain";
+  readonly precompile: PQAlgorithmPrecompileBinding | null;
 }
 
 export interface ArcPQCapabilities {
   readonly specVersion: string;
+  readonly supportedSpecVersions?: readonly string[];
   readonly signerName: string;
   readonly signerVersion: string;
   readonly experimental: boolean;
@@ -36,7 +36,7 @@ export interface ArcPQCapabilities {
 export interface ArcPQAccount {
   readonly keyId: string;
   readonly label: string;
-  readonly algorithm: "SLH-DSA-SHA2-128s";
+  readonly algorithm: PQAlgorithmId;
   readonly publicKey: HexString;
   readonly isDevTestKey: boolean;
   readonly createdAt: string;
@@ -60,6 +60,13 @@ export interface ArcPQSignStructuredParams {
   readonly hedging?: "hedged" | "deterministic";
 }
 
+export interface ArcPQSignTypedDataParams {
+  readonly publicKey?: HexString;
+  readonly typedData: Eip712TypedData | string;
+  readonly humanSummary?: string;
+  readonly hedging?: "hedged" | "deterministic";
+}
+
 export interface ArcPQSignRawParams {
   readonly publicKey?: HexString;
   readonly messageHex: HexString;
@@ -68,26 +75,41 @@ export interface ArcPQSignRawParams {
 }
 
 export interface ArcPQStructuredSignatureResult {
-  readonly algorithm: "SLH-DSA-SHA2-128s";
-  readonly framing: "fips205-pure-empty-context";
+  readonly algorithm: PQAlgorithmId;
+  readonly framing: PQAlgorithmFraming;
   readonly publicKey: HexString;
   readonly digest: HexString;
   readonly signature: HexString;
-  readonly calldata: HexString;
-  readonly precompile: HexString;
-  readonly selector: HexString;
+  readonly calldata: HexString | null;
+  readonly precompile: HexString | null;
+  readonly selector: HexString | null;
+  readonly isDevTestKey: boolean;
+}
+
+export interface ArcPQTypedDataSignatureResult {
+  readonly algorithm: PQAlgorithmId;
+  readonly framing: PQAlgorithmFraming;
+  readonly publicKey: HexString;
+  readonly primaryType: string;
+  readonly domainSeparator: HexString;
+  readonly structHash: HexString;
+  readonly digest: HexString;
+  readonly signature: HexString;
+  readonly calldata: HexString | null;
+  readonly precompile: HexString | null;
+  readonly selector: HexString | null;
   readonly isDevTestKey: boolean;
 }
 
 export interface ArcPQRawSignatureResult {
-  readonly algorithm: "SLH-DSA-SHA2-128s";
-  readonly framing: "fips205-pure-empty-context";
+  readonly algorithm: PQAlgorithmId;
+  readonly framing: PQAlgorithmFraming;
   readonly publicKey: HexString;
   readonly messageHex: HexString;
   readonly signature: HexString;
-  readonly calldata: HexString;
-  readonly precompile: HexString;
-  readonly selector: HexString;
+  readonly calldata: HexString | null;
+  readonly precompile: HexString | null;
+  readonly selector: HexString | null;
   readonly isDevTestKey: boolean;
 }
 

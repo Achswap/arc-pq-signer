@@ -3,6 +3,7 @@ import {
   ARC_PQ_EVENT_REQUEST,
   ARC_PQ_SPEC_VERSION,
 } from "./constants.js";
+import { SUPPORTED_PQ_ALGORITHM_IDS } from "./algorithms.js";
 import type {
   ArcPQAccount,
   ArcPQAnnounceDetail,
@@ -11,7 +12,9 @@ import type {
   ArcPQRawSignatureResult,
   ArcPQSignRawParams,
   ArcPQSignStructuredParams,
+  ArcPQSignTypedDataParams,
   ArcPQStructuredSignatureResult,
+  ArcPQTypedDataSignatureResult,
 } from "./types.js";
 
 declare global {
@@ -75,7 +78,7 @@ export async function discoverArcPQProviders(
         name: "Arc PQ Signer",
         rdns: window.arcPQ.rdns || "app.achswap.arc-pq-signer",
         specVersion: window.arcPQ.specVersion || ARC_PQ_SPEC_VERSION,
-        algorithms: ["SLH-DSA-SHA2-128s"],
+        algorithms: [...SUPPORTED_PQ_ALGORITHM_IDS],
         experimental: true,
       },
       provider: window.arcPQ,
@@ -122,6 +125,15 @@ export class ArcPQClient {
   ): Promise<ArcPQStructuredSignatureResult> {
     return this.provider.request<ArcPQStructuredSignatureResult>({
       method: "arc_pq_signStructured",
+      params: [params],
+    });
+  }
+
+  signTypedDataV4(
+    params: ArcPQSignTypedDataParams,
+  ): Promise<ArcPQTypedDataSignatureResult> {
+    return this.provider.request<ArcPQTypedDataSignatureResult>({
+      method: "arc_pq_signTypedData_v4",
       params: [params],
     });
   }

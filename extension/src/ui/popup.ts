@@ -14,6 +14,7 @@ import {
   ARC_PQ_VERIFY_SELECTOR,
   CIRCLE_PQ_REGISTRY_MAINNET,
   CIRCLE_PQ_SCHEME_SLH_DSA_SHA2_128S,
+  SUPPORTED_PQ_ALGORITHM_IDS,
   buildAchSwapAttestTx,
   buildAchSwapRegisterKeyTx,
   buildCirclePQRegistryRegisterTx,
@@ -21,7 +22,9 @@ import {
   computeAchSwapAttestPayloadHash,
   computeAchSwapRegisterPayloadHash,
   computeArcPQDigestV1,
+  computeEip712Digest,
   encodeCirclePQRegistryRevokeCalldata,
+  getPQAlgorithmSpec,
   keccak256Utf8,
   readAchSwapPQRegistryOnArc,
   readCirclePQRegistryOnArc,
@@ -32,8 +35,20 @@ import {
   type ArcRpcSimulationResult,
   type CirclePQRegistryStatus,
   type HexString,
+  type PQAlgorithmId,
 } from "../../../sdk/src/index.js";
+import { assertPasskeyPrf, enrollPasskeyPrf, isWebAuthnAvailable } from "../core/webauthn-prf.js";
 import { createAchSwapMark, createBrandEmblem, createIcon } from "./icons.js";
+
+type PasskeyMeta =
+  | { readonly enabled: false }
+  | {
+      readonly enabled: true;
+      readonly credentialIdB64: string;
+      readonly prfSaltB64: string;
+      readonly createdAt: string;
+      readonly label: string;
+    };
 
 interface UiPrefs {
   registryTarget: ArcPQRegistryTarget;
@@ -46,17 +61,19 @@ interface UiState {
   activeKeyId: string | null;
   accounts: ArcPQAccount[];
   settings: { idleLockMinutes: number; developerMode: boolean };
+  passkeyMeta?: PasskeyMeta;
   uiPrefs?: UiPrefs;
   permissions: Array<{ origin: string; connectedAt: string }>;
   pendingRequests: Array<{ requestId: string; origin: string; payload: { kind: string } }>;
 }
 
 interface PlaygroundResult {
+  algorithm: PQAlgorithmId;
   publicKey: HexString;
   isDevTestKey: boolean;
   messageHex: HexString;
   signatureHex: HexString;
-  calldataHex: HexString;
+  calldataHex: HexString | null;
   calldataBytes: number;
   signDurationMs: number;
   localVerify: { valid: boolean; durationMs: number };
@@ -103,6 +120,7 @@ let statusMsg: { text: string; tone: "info" | "error" | "ok" } | null = null;
 let busyText: string | null = null;
 let playgroundResult: PlaygroundResult | null = null;
 let resetArmed = false;
+let newKeyAlgorithmDraft: PQAlgorithmId = "SLH-DSA-SHA2-128s";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -273,7 +291,7 @@ function buildInitView(): HTMLElement {
       setStatus("Passphrases do not match", "error");
       return;
     }
-    busyText = "Deriving AES-256-GCM key & generating SLH-DSA-SHA2-128s keypair (~2-3s)...";
+    busyText = "Deriving AES-256-GCM key & generating SLH-DSA-SHA2-128s keypair (~0.3s)...";
     render();
     try {
       state = await sendUiCmd<UiState>("INIT_VAULT", {
@@ -293,6 +311,46 @@ function buildInitView(): HTMLElement {
 }
 
 function buildUnlockView(): HTMLElement {
+  const wrap = el("div", { class: "stack" });
+  const passkeyMeta = state?.passkeyMeta;
+  if (passkeyMeta?.enabled && isWebAuthnAvailable()) {
+    const passkeyBtn = el(
+      "button",
+      { class: "btn btn-cyan btn-block", type: "button", disabled: Boolean(busyText) },
+      createIcon("shield", 14),
+      `Unlock with Passkey (${passkeyMeta.label})`,
+    );
+    passkeyBtn.addEventListener("click", async () => {
+      busyText = "Waiting for WebAuthn passkey verification...";
+      render();
+      try {
+        const res = await assertPasskeyPrf(passkeyMeta.credentialIdB64, passkeyMeta.prfSaltB64);
+        state = await sendUiCmd<UiState>("UNLOCK_VAULT_WITH_PASSKEY", {
+          prfOutputHex: res.prfOutputHex,
+        });
+        syncPrefsFromState(state);
+        busyText = null;
+        setStatus("Vault unlocked with passkey", "ok");
+      } catch (e) {
+        busyText = null;
+        setStatus(e instanceof Error ? e.message : "Passkey unlock failed", "error");
+      }
+    });
+    wrap.appendChild(
+      el(
+        "div",
+        { class: "card card-hero" },
+        el("div", { class: "section-title" }, createIcon("shield", 13), "Passkey Unlock (WebAuthn PRF)"),
+        el(
+          "div",
+          { class: "muted" },
+          "Unlock your local vault with your enrolled passkey/biometric. Your passphrase below always remains active as recovery fallback.",
+        ),
+        passkeyBtn,
+      ),
+    );
+  }
+
   const passInput = el("input", {
     type: "password",
     placeholder: "Enter vault passphrase",
@@ -300,8 +358,8 @@ function buildUnlockView(): HTMLElement {
   });
   const form = el(
     "form",
-    { class: "card card-hero" },
-    el("div", { class: "section-title" }, createIcon("lock", 13), "Vault Locked"),
+    { class: passkeyMeta?.enabled ? "card" : "card card-hero" },
+    el("div", { class: "section-title" }, createIcon("lock", 13), passkeyMeta?.enabled ? "Passphrase Fallback" : "Vault Locked"),
     el(
       "div",
       { class: "muted" },
@@ -326,7 +384,8 @@ function buildUnlockView(): HTMLElement {
     }
   });
 
-  return form;
+  wrap.appendChild(form);
+  return wrap;
 }
 
 function buildKeysTab(): HTMLElement {
@@ -360,15 +419,26 @@ function buildKeysTab(): HTMLElement {
   // Active Key Hero Card
   const activeAcct = getActiveAccount();
   if (activeAcct) {
-    const copyPkBtn = el("button", { class: "btn btn-sm", type: "button" }, createIcon("copy", 12), "Copy 32B Key");
-    copyPkBtn.addEventListener("click", () => void copyText(activeAcct.publicKey, "32-byte SLH-DSA public key"));
+    const activeAlg: PQAlgorithmId = activeAcct.algorithm ?? "SLH-DSA-SHA2-128s";
+    const activeSpec = getPQAlgorithmSpec(activeAlg);
+    const isArcLive = activeSpec.onChainStatus === "live";
+
+    const copyPkBtn = el(
+      "button",
+      { class: "btn btn-sm", type: "button" },
+      createIcon("copy", 12),
+      `Copy ${activeSpec.publicKeyBytes.toLocaleString()}B Key`,
+    );
+    copyPkBtn.addEventListener("click", () =>
+      void copyText(activeAcct.publicKey, `${activeSpec.publicKeyBytes}-byte ${activeAlg} public key`),
+    );
 
     const goRegBtn = el(
       "button",
-      { class: "btn btn-sm btn-primary", type: "button" },
+      { class: "btn btn-sm btn-primary", type: "button", disabled: !isArcLive },
       createIcon("layers", 12),
-      "Register On-Chain",
-      createIcon("arrowRight", 12),
+      isArcLive ? "Register On-Chain" : "Off-Chain Only",
+      isArcLive ? createIcon("arrowRight", 12) : null,
     );
     goRegBtn.addEventListener("click", () => {
       activeTab = "register";
@@ -380,6 +450,9 @@ function buildKeysTab(): HTMLElement {
       activeTab = "verify";
       render();
     });
+
+    const pkDisplay =
+      activeAcct.publicKey.length > 74 ? shortHex(activeAcct.publicKey, 34, 24) : activeAcct.publicKey;
 
     wrap.appendChild(
       el(
@@ -394,14 +467,22 @@ function buildKeysTab(): HTMLElement {
             { class: "pills" },
             activeAcct.isDevTestKey
               ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY")
-              : el("span", { class: "pill pill-ok" }, "SLH-DSA-128s"),
+              : isArcLive
+                ? el("span", { class: "pill pill-ok" }, "SLH-DSA-128s · Arc Live")
+                : el("span", { class: "pill pill-warn" }, `${activeAlg} · Off-chain`),
           ),
         ),
         el("div", { class: "hero-key-name" }, activeAcct.label),
-        el("div", { class: "mono-well" }, activeAcct.publicKey),
+        el("div", { class: "mono-well" }, pkDisplay),
         activeAcct.isDevTestKey
           ? el("div", { class: "muted" }, "Deterministic test-seed key — isolated for testing only. Never register on mainnet.")
-          : null,
+          : !isArcLive
+            ? el(
+                "div",
+                { class: "muted" },
+                `Experimental ${activeSpec.fips} key (${activeSpec.publicKeyBytes.toLocaleString()}B pk / ${activeSpec.signatureBytes.toLocaleString()}B sig). Local & EIP-712 off-chain signing only; Arc 0x1800…0004 currently verifies SLH-DSA-SHA2-128s.`,
+              )
+            : null,
         el("div", { class: "row-wrap" }, goRegBtn, copyPkBtn, goVerifyBtn),
       ),
     );
@@ -421,11 +502,15 @@ function buildKeysTab(): HTMLElement {
 
   for (const acct of state?.accounts ?? []) {
     const isActive = acct.keyId === state?.activeKeyId;
+    const acctAlg: PQAlgorithmId = acct.algorithm ?? "SLH-DSA-SHA2-128s";
+    const acctSpec = getPQAlgorithmSpec(acctAlg);
     const item = el("div", { class: `key-item${isActive ? " active" : ""}` });
 
     const actions = el("div", { class: "row-wrap" });
     const copyBtn = el("button", { class: "btn btn-sm btn-ghost", type: "button" }, createIcon("copy", 11), "Copy");
-    copyBtn.addEventListener("click", () => void copyText(acct.publicKey, "32-byte public key"));
+    copyBtn.addEventListener("click", () =>
+      void copyText(acct.publicKey, `${acctSpec.publicKeyBytes}-byte ${acctAlg} public key`),
+    );
     actions.appendChild(copyBtn);
 
     if (!isActive) {
@@ -451,6 +536,9 @@ function buildKeysTab(): HTMLElement {
           { class: "row-wrap" },
           el("strong", {}, acct.label),
           isActive ? el("span", { class: "pill pill-ok" }, "Active") : null,
+          acctSpec.onChainStatus === "live"
+            ? el("span", { class: "pill pill-cyan" }, "SLH-DSA")
+            : el("span", { class: "pill pill-warn" }, `${acctAlg} · Off-chain`),
           acct.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
         ),
         actions,
@@ -460,24 +548,46 @@ function buildKeysTab(): HTMLElement {
     listCard.appendChild(item);
   }
 
+  const algSelect = el("select", {});
+  for (const id of SUPPORTED_PQ_ALGORITHM_IDS) {
+    const sp = getPQAlgorithmSpec(id);
+    const opt = el(
+      "option",
+      { value: id, selected: id === newKeyAlgorithmDraft },
+      sp.onChainStatus === "live"
+        ? `${id} (Arc Live · ${sp.fips})`
+        : `${id} (Off-chain Experimental · ${sp.fips})`,
+    );
+    algSelect.appendChild(opt);
+  }
+  algSelect.addEventListener("change", () => {
+    newKeyAlgorithmDraft = algSelect.value as PQAlgorithmId;
+  });
+
   const newLabel = el("input", { type: "text", placeholder: "New key label (optional)" });
   const genBtn = el("button", { class: "btn btn-sm btn-primary", type: "button" }, createIcon("plus", 13), "New Key");
   genBtn.addEventListener("click", async () => {
-    busyText = "Generating random SLH-DSA-SHA2-128s key in worker (~2s)...";
+    const selectedAlg = newKeyAlgorithmDraft;
+    busyText =
+      selectedAlg === "SLH-DSA-SHA2-128s"
+        ? "Generating random SLH-DSA-SHA2-128s key in worker (~0.2s)..."
+        : `Generating random ${selectedAlg} key in worker (<50ms)...`;
     render();
     try {
       state = await sendUiCmd<UiState>("GENERATE_KEY", {
-        label: newLabel.value.trim() || `Arc PQ Key #${(state?.accounts.length ?? 0) + 1}`,
+        algorithm: selectedAlg,
+        label: newLabel.value.trim() || `${selectedAlg} Key #${(state?.accounts.length ?? 0) + 1}`,
       });
       builtRegistryTx = null;
       busyText = null;
-      setStatus("Generated new SLH-DSA-SHA2-128s key", "ok");
+      setStatus(`Generated new ${selectedAlg} key`, "ok");
     } catch (e) {
       busyText = null;
       setStatus(e instanceof Error ? e.message : "Keygen failed", "error");
     }
   });
   listCard.appendChild(el("div", { class: "divider" }));
+  listCard.appendChild(el("label", { class: "field" }, "New Key Algorithm", algSelect));
   listCard.appendChild(el("div", { class: "input-row" }, newLabel, genBtn));
   wrap.appendChild(listCard);
 
@@ -684,7 +794,7 @@ async function buildAndSimulateAchSwapTx(): Promise<void> {
         keyEpoch: nextEpoch.toString(),
       });
 
-      busyText = "Signing 7,856-byte FIPS 205 Proof of Possession in worker (~12-15s)...";
+      busyText = "Signing 7,856-byte FIPS 205 Proof of Possession in worker (~1-2s)...";
       render();
 
       const signed = await sendUiCmd<{
@@ -754,7 +864,7 @@ async function buildAndSimulateAchSwapTx(): Promise<void> {
         keyEpoch: live.keyEpoch.toString(),
       });
 
-      busyText = "Signing 7,856-byte FIPS 205 attestation in worker (~12-15s)...";
+      busyText = "Signing 7,856-byte FIPS 205 attestation in worker (~1-2s)...";
       render();
 
       const signed = await sendUiCmd<{
@@ -799,6 +909,22 @@ async function buildAndSimulateAchSwapTx(): Promise<void> {
 function buildRegisterTab(): HTMLElement {
   const wrap = el("div", { class: "stack" });
   const activeAcct = getActiveAccount();
+  const activeIsSlhDsa = (activeAcct?.algorithm ?? "SLH-DSA-SHA2-128s") === "SLH-DSA-SHA2-128s";
+
+  if (activeAcct && !activeIsSlhDsa) {
+    wrap.appendChild(
+      el(
+        "div",
+        { class: "card card-warn" },
+        el("div", { class: "section-title" }, createIcon("alert", 13), "SLH-DSA-SHA2-128s Key Required"),
+        el(
+          "div",
+          { class: "muted" },
+          `Your active key uses ${activeAcct.algorithm} (off-chain experimental). Both Arc Official (Circle PQRegistry) and AchSwap (AchPQKeyRegistry) currently require an SLH-DSA-SHA2-128s (FIPS 205) key. Switch keys on the Keys tab to register on-chain.`,
+        ),
+      ),
+    );
+  }
 
   // Prominent Dual-Registry Segmented Toggle (Arc Official | AchSwap)
   const arcOpt = el(
@@ -1002,7 +1128,11 @@ function buildRegisterTab(): HTMLElement {
   if (isArc) {
     const buildCircleBtn = el(
       "button",
-      { class: "btn btn-cyan btn-block", type: "button", disabled: Boolean(busyText) || Boolean(activeAcct?.isDevTestKey) },
+      {
+        class: "btn btn-cyan btn-block",
+        type: "button",
+        disabled: Boolean(busyText) || Boolean(activeAcct?.isDevTestKey) || !activeIsSlhDsa,
+      },
       createIcon("spark", 14),
       "Build & Simulate register() on Arc Mainnet",
     );
@@ -1045,11 +1175,15 @@ function buildRegisterTab(): HTMLElement {
 
     const buildAchBtn = el(
       "button",
-      { class: "btn btn-primary btn-block", type: "button", disabled: Boolean(busyText) || Boolean(activeAcct?.isDevTestKey) },
+      {
+        class: "btn btn-primary btn-block",
+        type: "button",
+        disabled: Boolean(busyText) || Boolean(activeAcct?.isDevTestKey) || !activeIsSlhDsa,
+      },
       createIcon("shield", 14),
       achSwapMode === "registerKey"
-        ? "Sign PoP & Simulate registerKey() (~14s)"
-        : "Sign & Simulate attest() (~14s)",
+        ? "Sign PoP & Simulate registerKey() (~1-2s)"
+        : "Sign & Simulate attest() (~1-2s)",
     );
     buildAchBtn.addEventListener("click", () => void buildAndSimulateAchSwapTx());
     actionCard.appendChild(buildAchBtn);
@@ -1134,19 +1268,29 @@ function buildRegisterTab(): HTMLElement {
 
 function buildVerifyTab(): HTMLElement {
   const wrap = el("div", { class: "stack" });
+  const activeAcct = getActiveAccount();
+  const activeAlg: PQAlgorithmId = activeAcct?.algorithm ?? "SLH-DSA-SHA2-128s";
+  const activeSpec = getPQAlgorithmSpec(activeAlg);
+  const canVerifyLive = activeSpec.onChainStatus === "live";
+
   const msgInput = el("textarea", {}, "Hello Arc Mainnet Post-Quantum Precompile!");
   const modeSelect = el(
     "select",
     {},
     el("option", { value: "structured" }, "Canonical ArcPQDigestV1 (32 B digest)"),
+    el("option", { value: "eip712" }, "EIP-712 Typed Data (32 B digest)"),
     el("option", { value: "raw" }, "Raw UTF-8 message bytes"),
   );
-  const liveCheck = el("input", { type: "checkbox", checked: true });
+  const liveCheck = el("input", {
+    type: "checkbox",
+    checked: canVerifyLive,
+    disabled: !canVerifyLive,
+  });
   const runBtn = el(
     "button",
     { class: "btn btn-primary btn-block", type: "button", disabled: Boolean(busyText) },
     createIcon("shield", 14),
-    "Sign & Verify on Arc Mainnet (Read-Only)",
+    canVerifyLive ? "Sign & Verify on Arc Mainnet (Read-Only)" : `Sign & Verify Locally (${activeAlg})`,
   );
 
   runBtn.addEventListener("click", async () => {
@@ -1166,17 +1310,46 @@ function buildVerifyTab(): HTMLElement {
         keyEpoch: "0",
       });
       messageHex = computed.digestHex;
+    } else if (modeSelect.value === "eip712") {
+      const computed = computeEip712Digest({
+        domain: {
+          name: "Arc PQ Playground",
+          version: "1",
+          chainId: ARC_MAINNET_CHAIN_ID,
+          verifyingContract: "0x0000000000000000000000000000000000005042",
+        },
+        primaryType: "Attestation",
+        types: {
+          EIP712Domain: [
+            { name: "name", type: "string" },
+            { name: "version", type: "string" },
+            { name: "chainId", type: "uint256" },
+            { name: "verifyingContract", type: "address" },
+          ],
+          Attestation: [
+            { name: "statement", type: "string" },
+            { name: "timestamp", type: "uint256" },
+          ],
+        },
+        message: {
+          statement: rawText,
+          timestamp: String(Math.floor(Date.now() / 1000)),
+        },
+      });
+      messageHex = computed.digestHex;
     } else {
       messageHex = bytesToHex(new TextEncoder().encode(rawText));
     }
 
-    busyText = "Signing SLH-DSA-SHA2-128s in offscreen worker (~1-2s pure JS)... UI stays responsive.";
+    busyText = canVerifyLive
+      ? "Signing SLH-DSA-SHA2-128s in offscreen worker (~1-2s pure JS)... UI stays responsive."
+      : `Signing ${activeAlg} in offscreen worker...`;
     render();
     try {
       playgroundResult = await sendUiCmd<PlaygroundResult>("PLAYGROUND_SIGN_AND_VERIFY", {
         messageHex,
         hedging: "hedged",
-        verifyLive: liveCheck.checked,
+        verifyLive: canVerifyLive && liveCheck.checked,
       });
       busyText = null;
       setStatus("Signed and verified successfully", "ok");
@@ -1193,13 +1366,15 @@ function buildVerifyTab(): HTMLElement {
       el(
         "div",
         { class: "row" },
-        el("span", { class: "section-title" }, createIcon("shield", 13), "Arc Precompile Verifier"),
-        el("span", { class: "pill pill-cyan" }, "Read-Only · Free"),
+        el("span", { class: "section-title" }, createIcon("shield", 13), canVerifyLive ? "Arc Precompile Verifier" : `${activeAlg} Local Verifier`),
+        el("span", { class: canVerifyLive ? "pill pill-cyan" : "pill pill-warn" }, canVerifyLive ? "Read-Only · Free" : "Off-Chain Local"),
       ),
       el(
         "div",
         { class: "muted" },
-        `Tests live Pure FIPS 205 verification via eth_call against ${ARC_PQ_PRECOMPILE_ADDRESS} (selector ${ARC_PQ_VERIFY_SELECTOR}). Zero gas spent — does not broadcast a transaction.`,
+        canVerifyLive
+          ? `Tests live Pure FIPS 205 verification via eth_call against ${ARC_PQ_PRECOMPILE_ADDRESS} (selector ${ARC_PQ_VERIFY_SELECTOR}). Zero gas spent — does not broadcast a transaction.`
+          : `Active key is ${activeAlg} (${activeSpec.fips}). Verified locally via @noble/post-quantum@0.8.0; Arc's 0x1800…0004 precompile currently verifies SLH-DSA-SHA2-128s only.`,
       ),
       el("label", { class: "field" }, "Payload Format", modeSelect),
       el("label", { class: "field" }, "Message", msgInput),
@@ -1207,7 +1382,13 @@ function buildVerifyTab(): HTMLElement {
         "label",
         { class: "check-row" },
         liveCheck,
-        el("span", {}, "Verify live via eth_call on rpc.mainnet.arc.io (Chain 5042)"),
+        el(
+          "span",
+          {},
+          canVerifyLive
+            ? "Verify live via eth_call on rpc.mainnet.arc.io (Chain 5042)"
+            : "Arc Mainnet eth_call verification (SLH-DSA-SHA2-128s only)",
+        ),
       ),
       runBtn,
     ),
@@ -1215,10 +1396,27 @@ function buildVerifyTab(): HTMLElement {
 
   if (playgroundResult) {
     const r = playgroundResult;
-    const copySigBtn = el("button", { class: "btn btn-sm", type: "button" }, createIcon("copy", 11), "Copy 7,856B Sig");
-    copySigBtn.addEventListener("click", () => void copyText(r.signatureHex, "7,856-byte signature"));
-    const copyCdBtn = el("button", { class: "btn btn-sm btn-ghost", type: "button" }, createIcon("copy", 11), `Copy ${r.calldataBytes}B Calldata`);
-    copyCdBtn.addEventListener("click", () => void copyText(r.calldataHex, "precompile calldata"));
+    const rSpec = getPQAlgorithmSpec(r.algorithm ?? "SLH-DSA-SHA2-128s");
+    const sigBytes = (r.signatureHex.length - 2) / 2;
+    const copySigBtn = el(
+      "button",
+      { class: "btn btn-sm", type: "button" },
+      createIcon("copy", 11),
+      `Copy ${sigBytes.toLocaleString()}B Sig`,
+    );
+    copySigBtn.addEventListener("click", () => void copyText(r.signatureHex, `${sigBytes}-byte ${rSpec.id} signature`));
+    const copyCdBtn = r.calldataHex
+      ? el(
+          "button",
+          { class: "btn btn-sm btn-ghost", type: "button" },
+          createIcon("copy", 11),
+          `Copy ${r.calldataBytes}B Calldata`,
+        )
+      : null;
+    if (copyCdBtn && r.calldataHex) {
+      const cd = r.calldataHex;
+      copyCdBtn.addEventListener("click", () => void copyText(cd, "precompile calldata"));
+    }
 
     const allOk = r.localVerify.valid && (!r.liveVerify || r.liveVerify.verified);
     wrap.appendChild(
@@ -1229,7 +1427,12 @@ function buildVerifyTab(): HTMLElement {
           "div",
           { class: "row" },
           el("span", { class: "section-title" }, "Verification Result"),
-          r.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
+          el(
+            "div",
+            { class: "pills" },
+            el("span", { class: rSpec.onChainStatus === "live" ? "pill pill-cyan" : "pill pill-warn" }, rSpec.id),
+            r.isDevTestKey ? el("span", { class: "pill pill-danger" }, "DEV TEST KEY") : null,
+          ),
         ),
         el(
           "div",
@@ -1247,17 +1450,23 @@ function buildVerifyTab(): HTMLElement {
             el(
               "span",
               { class: "metric-val" },
-              r.liveVerify ? (r.liveVerify.verified ? "TRUE (0x…01)" : "FALSE") : "Skipped",
+              r.liveVerify
+                ? r.liveVerify.verified
+                  ? "TRUE (0x…01)"
+                  : "FALSE"
+                : rSpec.onChainStatus === "live"
+                  ? "Skipped"
+                  : "Off-chain N/A",
             ),
           ),
         ),
         el(
           "div",
           { class: "muted" },
-          `Sign time: ${(r.signDurationMs / 1000).toFixed(2)}s · Mode: Read-Only eth_call (not an on-chain attestation)`,
+          `Sign time: ${r.signDurationMs < 100 ? `${r.signDurationMs}ms` : `${(r.signDurationMs / 1000).toFixed(2)}s`} · ${rSpec.fips}${r.liveVerify ? " · Read-Only eth_call (not an on-chain attestation)" : ""}`,
         ),
         el("div", { class: "kv-row" }, el("span", { class: "kv-label" }, "Signed Message / Digest"), el("span", { class: "mono" }, shortHex(r.messageHex, 20, 14))),
-        el("div", { class: "kv-row" }, el("span", { class: "kv-label" }, "Public Key (32 B)"), el("span", { class: "mono" }, shortHex(r.publicKey, 20, 14))),
+        el("div", { class: "kv-row" }, el("span", { class: "kv-label" }, `Public Key (${rSpec.publicKeyBytes.toLocaleString()} B)`), el("span", { class: "mono" }, shortHex(r.publicKey, 20, 14))),
         el("div", { class: "row-wrap" }, copySigBtn, copyCdBtn),
       ),
     );
@@ -1296,6 +1505,83 @@ function buildSettingsTab(): HTMLElement {
     }
   }
   wrap.appendChild(permCard);
+
+  // Passkey Unlock (WebAuthn PRF)
+  const passkeyMeta = state?.passkeyMeta;
+  const passkeySupported = isWebAuthnAvailable();
+  const passkeyCard = el(
+    "div",
+    { class: "card" },
+    el(
+      "div",
+      { class: "row" },
+      el("span", { class: "section-title" }, createIcon("shield", 13), "Passkey Unlock (WebAuthn PRF)"),
+      el(
+        "span",
+        { class: passkeyMeta?.enabled ? "pill pill-ok" : "pill pill-muted" },
+        passkeyMeta?.enabled ? "Enabled" : "Off",
+      ),
+    ),
+    el(
+      "div",
+      { class: "muted" },
+      "Optionally wrap your local vault AES-256-GCM key with a device passkey or security key supporting WebAuthn PRF (HKDF-SHA-256). Your passphrase always remains active as recovery fallback.",
+    ),
+  );
+  if (passkeyMeta?.enabled) {
+    passkeyCard.appendChild(
+      el(
+        "div",
+        { class: "muted" },
+        `Enrolled: ${passkeyMeta.label} (${passkeyMeta.createdAt.slice(0, 10)})`,
+      ),
+    );
+    const disableBtn = el(
+      "button",
+      { class: "btn btn-sm btn-danger", type: "button", disabled: Boolean(busyText) },
+      "Disable Passkey Unlock",
+    );
+    disableBtn.addEventListener("click", async () => {
+      try {
+        state = await sendUiCmd<UiState>("DISABLE_PASSKEY_UNLOCK");
+        setStatus("Passkey unlock disabled (passphrase remains active)", "info");
+      } catch (e) {
+        setStatus(e instanceof Error ? e.message : "Disable failed", "error");
+      }
+    });
+    passkeyCard.appendChild(disableBtn);
+  } else {
+    const enableBtn = el(
+      "button",
+      {
+        class: "btn btn-cyan btn-block",
+        type: "button",
+        disabled: Boolean(busyText) || !passkeySupported,
+      },
+      createIcon("shield", 13),
+      passkeySupported ? "Enable Passkey Unlock" : "WebAuthn Unavailable",
+    );
+    enableBtn.addEventListener("click", async () => {
+      busyText = "Prompting device authenticator for WebAuthn PRF enrollment...";
+      render();
+      try {
+        const enrolled = await enrollPasskeyPrf();
+        state = await sendUiCmd<UiState>("ENABLE_PASSKEY_UNLOCK", {
+          credentialIdB64: enrolled.credentialIdB64,
+          prfSaltB64: enrolled.prfSaltB64,
+          prfOutputHex: enrolled.prfOutputHex,
+          label: "Device Passkey",
+        });
+        busyText = null;
+        setStatus("Passkey unlock enabled (passphrase remains recovery fallback)", "ok");
+      } catch (e) {
+        busyText = null;
+        setStatus(e instanceof Error ? e.message : "Passkey enrollment failed", "error");
+      }
+    });
+    passkeyCard.appendChild(enableBtn);
+  }
+  wrap.appendChild(passkeyCard);
 
   // Settings
   const devToggle = el("input", {
