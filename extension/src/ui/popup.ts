@@ -1170,7 +1170,7 @@ function buildVerifyTab(): HTMLElement {
       messageHex = bytesToHex(new TextEncoder().encode(rawText));
     }
 
-    busyText = "Signing SLH-DSA-SHA2-128s in offscreen worker (~10-15s pure JS)... UI stays responsive.";
+    busyText = "Signing SLH-DSA-SHA2-128s in offscreen worker (~1-2s pure JS)... UI stays responsive.";
     render();
     try {
       playgroundResult = await sendUiCmd<PlaygroundResult>("PLAYGROUND_SIGN_AND_VERIFY", {

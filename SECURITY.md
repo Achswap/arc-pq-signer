@@ -39,7 +39,7 @@ Untrusted Zone (Web Page)        Bridge (Content Script)      Trusted Zone (MV3 
 - **JavaScript Memory Erasure:** Although secret key `Uint8Array` buffers are overwritten with zeros (`.fill(0)`) immediately after signing and on lock/idle timeout as best-effort hygiene, JavaScript engines and garbage collectors **cannot guarantee complete physical memory erasure**.
 - **ECDSA Independence:** Signing a payload with `SLH-DSA-SHA2-128s` does not change how existing EVM EOAs sign native transactions; EOA ownership remains ECDSA-dependent until protocol-level post-quantum account abstraction (e.g., EIP-8141) is finalized and deployed.
 - **Read-Only Verification vs On-Chain Attestations:** The extension's built-in Playground performs read-only `eth_call` checks against `0x1800000000000000000000000000000000000004`. Read-only verification proves the signature matches the live Arc Mainnet precompile, but it does **not** broadcast a transaction or write an on-chain attestation.
-- **Signing Latency:** Pure-JS `SLH-DSA-SHA2-128s` signing (`@noble/post-quantum`) takes approximately 10–15 seconds on a typical desktop CPU (verified in `benchmarks/RESULTS.md`). Signing runs off the UI thread so the popup remains responsive, and cryptographic parameters are never weakened for speed.
+- **Signing Latency:** Pure-JS `SLH-DSA-SHA2-128s` signing (`@noble/post-quantum@0.8.0`) takes ~1.3–1.5 seconds median on a laptop CPU (verified in `benchmarks/RESULTS.md`; longer on slower devices or under load). Signing runs off the UI thread so the popup remains responsive, and cryptographic parameters are never weakened for speed.
 
 ---
 

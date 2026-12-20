@@ -37,7 +37,7 @@ function sha256Hex(bytes) {
   return "0x" + crypto.createHash("sha256").update(bytes).digest("hex");
 }
 
-console.log("Generating deterministic SLH-DSA-SHA2-128s test vectors (pure JS ~45-60s)...");
+console.log("Generating deterministic SLH-DSA-SHA2-128s test vectors (pure JS ~5-10s)...");
 const { publicKey: pk, secretKey: sk } = slh_dsa_sha2_128s.keygen(SEED_48);
 const { publicKey: altPk } = slh_dsa_sha2_128s.keygen(ALT_SEED_48);
 

@@ -77,4 +77,4 @@ npm run test:vectors:live
 - **ECDSA accounts remain ECDSA-dependent:** Signing with `SLH-DSA-SHA2-128s` does not replace native EOA ECDSA signatures until protocol-level post-quantum account abstraction (e.g., EIP-8141) ships.
 - **Read-only `eth_call` ≠ on-chain attestation:** Playground verification checks validity against Arc's live precompile without sending a transaction.
 - **Browser / JS memory limits:** Secret key buffers are overwritten (`.fill(0)`) after use as best-effort hygiene, but JavaScript engines and compromised browsers/OSes cannot guarantee complete memory erasure.
-- **Pure-JS signing latency:** `SLH-DSA-SHA2-128s` signing in pure JS takes ~10–15 seconds (executed off the UI thread in a dedicated Web Worker; cryptographic parameters are never weakened for speed).
+- **Pure-JS signing latency:** `SLH-DSA-SHA2-128s` signing in pure JS (`@noble/post-quantum@0.8.0`) takes ~1.3–1.5 seconds median on a laptop CPU (executed off the UI thread in a dedicated Web Worker; cryptographic parameters are never weakened for speed).

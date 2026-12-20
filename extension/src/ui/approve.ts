@@ -356,7 +356,7 @@ function render() {
     busyText =
       payload.kind === "connect"
         ? "Granting origin permission..."
-        : "Signing SLH-DSA-SHA2-128s in background worker (~10-15s pure JS)...";
+        : "Signing SLH-DSA-SHA2-128s in background worker (~1-2s pure JS)...";
     errorText = null;
     render();
     try {

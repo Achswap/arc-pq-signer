@@ -4,7 +4,7 @@
  *
  * Verifies every positive and negative vector across:
  *   1. `@achswap/arc-pq-sdk` (canonical ArcPQDigestV1 + precompile ABI encoding)
- *   2. `@noble/post-quantum@0.5.4` (pure JS FIPS 205)
+ *   2. `@noble/post-quantum@0.8.0` (pure JS FIPS 205)
  *   3. Node.js OpenSSL 3.5+ native C `slh-dsa-sha2-128s` (when available)
  *   4. Optional `--live` read-only `eth_call` against Arc Mainnet `0x1800...0004`
  */

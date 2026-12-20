@@ -25,20 +25,21 @@ Measured empirically against live **Arc Mainnet (Chain ID `5042`, blocks `#36906
 
 ## 2. Client & Server Signing / Verification Latency
 
-Measured single-threaded on an **AMD Ryzen 5 PRO 3500U w/ Radeon Vega Mobile Gfx** (4 cores / 8 threads, x64, Windows 11 build `26300`, 14 GB usable RAM, Node `v26.3.0`, OpenSSL `3.5.6`, `@noble/post-quantum@0.5.4`, warmups discarded before timing):
+Measured single-threaded on an **AMD Ryzen 5 PRO 3500U w/ Radeon Vega Mobile Gfx** (4 cores / 8 threads, x64, Windows 11 build `26300`, 14 GB usable RAM, Node `v26.3.0`, OpenSSL `3.5.6`, `@noble/post-quantum@0.8.0`, warmups discarded before timing):
 
 | Implementation | Operation | Iterations (`n`) | Min | Median | p95 | Max |
 |---|---|---:|---:|---:|---:|---:|
-| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `keygen` | 20 | 811.4 ms | **1,191.6 ms** | 1,425.4 ms | 1,497.4 ms |
-| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `sign` (deterministic, 32 B) | 10 | 7,149.3 ms | **8,547.7 ms** | 9,307.6 ms | 9,307.6 ms |
-| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `sign` (hedged, 32 B) | 10 | 6,267.6 ms | **7,135.7 ms** | 7,963.0 ms | 7,963.0 ms |
-| `@noble/post-quantum@0.5.4` (pure JS, used in MV3 worker) | `verify` (32 B) | 100 | 4.5 ms | **5.7 ms** | 12.9 ms | 14.7 ms |
-| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `keygen` | 30 | 54.3 ms | **56.2 ms** | 145.7 ms | 146.0 ms |
-| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `sign` (32 B) | 25 | 515.9 ms | **757.6 ms** | 942.3 ms | 944.0 ms |
-| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `verify` (32 B) | 100 | 0.6 ms | **0.8 ms** | 1.2 ms | 1.4 ms |
-| WebCrypto `PBKDF2-SHA-256` (600,000 iters) | vault unlock / KDF | 20 | 132.0 ms | **259.6 ms** | 324.2 ms | 357.0 ms |
+| `@noble/post-quantum@0.8.0` (pure JS, used in MV3 worker) | `keygen` | 20 | 157.2 ms | **163.8 ms** | 168.9 ms | 171.9 ms |
+| `@noble/post-quantum@0.8.0` (pure JS, used in MV3 worker) | `sign` (deterministic, 32 B) | 10 | 1,250.8 ms | **1,305.7 ms** | 1,785.8 ms | 1,785.8 ms |
+| `@noble/post-quantum@0.8.0` (pure JS, used in MV3 worker) | `sign` (hedged, 32 B) | 10 | 1,292.6 ms | **1,470.1 ms** | 1,914.7 ms | 1,914.7 ms |
+| `@noble/post-quantum@0.8.0` (pure JS, used in MV3 worker) | `verify` (32 B) | 100 | 1.3 ms | **1.8 ms** | 3.4 ms | 10.0 ms |
+| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `keygen` | 30 | 77.4 ms | **84.9 ms** | 131.7 ms | 135.4 ms |
+| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `sign` (32 B) | 25 | 514.6 ms | **573.2 ms** | 659.0 ms | 692.0 ms |
+| OpenSSL `3.5.6` (native C, Node `node:crypto`) | `verify` (32 B) | 100 | 0.5 ms | **0.5 ms** | 0.6 ms | 0.7 ms |
+| WebCrypto `PBKDF2-SHA-256` (600,000 iters) | vault unlock / KDF | 20 | 143.2 ms | **149.6 ms** | 158.7 ms | 162.6 ms |
 
 ### UX & Architecture Notes
-- Pure-JS `SLH-DSA-SHA2-128s` signing runs inside an **isolated MV3 Offscreen Document / Web Worker** so the browser UI and approval popup remain responsive with a clear progress indicator (~7–9 s on a laptop Ryzen 5 PRO 3500U, longer on slower CPUs or under load).
-- Verification takes only ~5.7 ms median in JS (~0.8 ms in native C), enabling instant local pre-flight checks before any RPC or on-chain call.
+- Upgrading from `@noble/post-quantum@0.5.4` to **`@noble/post-quantum@0.8.0`** cut pure-JS `SLH-DSA-SHA2-128s` median latency on the same hardware by **7.3× for `keygen`** (`1,191.6 ms` → `163.8 ms`), **6.5× for deterministic `sign`** (`8,547.7 ms` → `1,305.7 ms`), **4.9× for hedged `sign`** (`7,135.7 ms` → `1,470.1 ms`), and **3.2× for `verify`** (`5.7 ms` → `1.8 ms`), with byte-for-byte identical deterministic test vectors.
+- Pure-JS `SLH-DSA-SHA2-128s` signing runs inside an **isolated MV3 Offscreen Document / Web Worker** so the browser UI and approval popup remain responsive with a clear progress indicator (~1.3–1.5 s median on a laptop Ryzen 5 PRO 3500U, longer on slower CPUs or under load).
+- Verification takes only ~1.8 ms median in JS (~0.5 ms in native C), enabling instant local pre-flight checks before any RPC or on-chain call.
 - Run `npm run bench` (or `BENCH_ITERS=N npm run bench`) to reproduce signing, verification, and PBKDF2-SHA-256 (600,000 iterations) vault KDF benchmarks on your own hardware.

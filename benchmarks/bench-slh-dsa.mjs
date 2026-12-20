@@ -6,9 +6,18 @@
  */
 
 import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import { slh_dsa_sha2_128s } from "@noble/post-quantum/slh-dsa.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const noblePkg = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, "..", "node_modules", "@noble", "post-quantum", "package.json"), "utf8"),
+);
+const NOBLE_VERSION = noblePkg.version;
 
 const OVERRIDE_ITERS = process.env.BENCH_ITERS ? Number(process.env.BENCH_ITERS) : null;
 const msg32 = crypto.createHash("sha256").update("arc-pq-signer-benchmark-v1").digest();
@@ -56,7 +65,7 @@ const cpuModel = (os.cpus()[0]?.model ?? "unknown").trim();
 console.log(`=== Arc PQ Signer Benchmarks ===`);
 console.log(`  CPU:     ${cpuModel} (${os.cpus().length} logical cores, ${os.arch()})`);
 console.log(`  OS/RAM:  ${os.platform()} ${os.release()} · ${Math.round(os.totalmem() / 1024 ** 3)} GB RAM`);
-console.log(`  Runtime: Node ${process.version}, OpenSSL ${process.versions.openssl}`);
+console.log(`  Runtime: Node ${process.version}, OpenSSL ${process.versions.openssl}, @noble/post-quantum@${NOBLE_VERSION}`);
 console.log("");
 
 await runBench("noble_slh_dsa_keygen", () => slh_dsa_sha2_128s.keygen(), 20, 1);
